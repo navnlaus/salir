@@ -172,7 +172,9 @@ JSON lines, commands on stdin, events on stdout (`src/control.rs`):
 
 `SALIR_TRACE=1` (what salir does), `SALIR_CONSOLE=1` (pages' console),
 `SALIR_LOG=1` or `verbose` (CEF's log, in its cache folder: `chrome_debug.log`),
-`SALIR_CHROMIUM_FLAGS="name=value …"` (Chromium's switches).
+`SALIR_CHROMIUM_FLAGS="name=value …"` (Chromium's switches),
+`SALIR_SHARED_TEXTURES=0` (pages' frames through memory, not shared on the GPU:
+slower, a copy each frame; for when a driver misbehaves with shared textures).
 
 A direct window's input reaches Chromium as salir does CEF's work, so salir
 does it every 4 ms while one is open (every 33 ms at most otherwise, and when

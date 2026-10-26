@@ -594,7 +594,10 @@ impl Page {
         }
         let window_info = WindowInfo {
             windowless_rendering_enabled: 1,
-            shared_texture_enabled: cfg!(target_os = "linux") as _,
+            // SALIR_SHARED_TEXTURES=0: the page's frames through memory (on_paint), not shared
+            // on the GPU (on_accelerated_paint): slower, but no GPU memory shared between
+            // Chromium's process and this one (for telling whether that's what upsets a driver).
+            shared_texture_enabled: (cfg!(target_os = "linux") && std::env::var("SALIR_SHARED_TEXTURES").as_deref() != Ok("0")) as _,
             ..Default::default()
         };
         browser_host_create_browser_sync(Some(&window_info), Some(&mut client), Some(&url.into()), Some(&settings), None, None).map(|browser| Page { browser: Some(browser), view: None, shared: shared.clone() })
