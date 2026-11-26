@@ -23,6 +23,7 @@ mod cosmetic;
 mod embed;
 mod gpu;
 mod keys;
+mod mpvvideo;
 mod plugin;
 mod web;
 #[cfg(target_os = "linux")]

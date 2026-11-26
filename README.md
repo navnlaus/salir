@@ -127,7 +127,13 @@ navigator's, alike; a view is made blank, given it, then its address). Web views
 `DNT: 1` and `Sec-GPC: 1`, refuse third parties' cookies and show WebRTC the public address
 only; their cookies are written to disk as pages load (and every 30 s); copy, cut and paste
 are the app's (`{copy}` → `{copied: text}`, `{paste: text}`), Chromium's clipboard not
-reaching the desktop's. salir closes as its windows' close buttons would on SIGTERM. [src/web.rs](src/web.rs)
+reaching the desktop's. salir closes as its windows' close buttons would on SIGTERM. `video: "mpv"`: video Chromium can't play here (H.264, HLS's, HEVC: CEF's
+builds have no such codecs) played by libmpv in the page's process, into the page's own
+`<video>` ([src/mpvvideo.rs](src/mpvvideo.rs), [src/video.js](src/video.js)): its frames
+through a generated video track, mpv playing the sound, the element answering as Chromium's
+would (play, pause, currentTime, its events), so the site's player, controls and CSS work
+as ever; any `<video>`, whenever it comes. Not yet: video a site's script feeds in pieces
+(Media Source Extensions), DRM. [src/web.rs](src/web.rs)
 has the rest.
 
 And messages with the app:

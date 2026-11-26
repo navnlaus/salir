@@ -613,6 +613,9 @@ impl App {
             if let Some(path) = opt("cosmetic") {
                 crate::web::set_cosmetic(path);
             }
+            if opt("video") == Some("mpv") {
+                crate::web::set_mpv_video(true);
+            }
             if let Some(identity) = options.get("identity").filter(|v| v.is_object()) {
                 crate::web::set_identity(identity.clone());
             }

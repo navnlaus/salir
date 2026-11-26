@@ -22,6 +22,8 @@
 //!              the background, every view's, the last one given
 //!   cosmetic   what pages are given as they start (cosmetic.rs: scriptlets, elements
 //!              hidden), a JSON file: every view's
+//!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in the page's own
+//!              <video> (mpvvideo.rs; libmpv there): every view's
 //!
 //! Messages from the view: {"address": url} {"title": text} {"icons": [url]}
 //! {"loading": bool, "back": bool, "forward": bool} {"progress": 0..1} {"status": text}
@@ -62,6 +64,8 @@ pub struct WebState {
     pub events: Vec<Value>,
     /// Its address, loaded once it's made (it's made blank: created()).
     pub start: Option<String>,
+    /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
+    pub video_note: Option<(String, Instant)>,
     pub keys: HashSet<String>,
     pub downloads_dir: Option<PathBuf>,
     pub(crate) dialogs: HashMap<u64, JsdialogCallback>,
@@ -312,6 +316,17 @@ pub fn set_cosmetic(path: &str) {
 
 pub fn cosmetic_path() -> Option<String> {
     COSMETIC.read().unwrap().clone()
+}
+
+// Video Chromium can't play, played by mpv in the page (mpvvideo.rs): for page processes started from now on.
+static MPV_VIDEO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_mpv_video(on: bool) {
+    MPV_VIDEO.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mpv_video() -> bool {
+    MPV_VIDEO.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // adblock-rust's names for a request's kind.
@@ -602,7 +617,8 @@ pub fn context_menu(shared: &Shared, params: &ContextMenuParams) {
         ContextMenuMediaType::CANVAS => "canvas",
         _ => "",
     };
-    push(shared, json!({ "menu": { "x": params.xcoord(), "y": params.ycoord(), "link": s(params.link_url()), "src": s(params.source_url()), "media": media, "selection": s(params.selection_text()), "editable": params.is_editable() == 1, "page": s(params.page_url()), "frame": s(params.frame_url()), "title": s(params.title_text()) } }));
+    let video = shared.state.borrow_mut().web.as_mut().and_then(|w| w.video_note.take()).filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|(u, _)| u);
+    push(shared, json!({ "menu": { "x": params.xcoord(), "y": params.ycoord(), "link": s(params.link_url()), "src": s(params.source_url()), "media": media, "selection": s(params.selection_text()), "editable": params.is_editable() == 1, "page": s(params.page_url()), "frame": s(params.frame_url()), "title": s(params.title_text()), "video": video } }));
 }
 
 /// A view's page's file dialog: the app's to answer ("files").

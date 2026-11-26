@@ -158,8 +158,12 @@ wrap_browser_process_handler! {
 
         // A page process: where web pages' scriptlets and hidden elements are (cosmetic.rs).
         fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
-            if let (Some(cl), Some(path)) = (command_line, crate::web::cosmetic_path()) {
+            let Some(cl) = command_line else { return };
+            if let Some(path) = crate::web::cosmetic_path() {
                 cl.append_switch_with_value(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
+            }
+            if crate::web::mpv_video() {
+                cl.append_switch(Some(&crate::mpvvideo::SWITCH.into()));
             }
         }
     }
@@ -215,6 +219,10 @@ wrap_render_process_handler! {
                 let path = command_line_get_global().map(|c| CefString::from(&c.switch_value(Some(&crate::cosmetic::SWITCH.into()))).to_string()).filter(|p| !p.is_empty());
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let Some(context) = context else { return };
+                // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
+                if command_line_get_global().is_some_and(|c| c.has_switch(Some(&crate::mpvvideo::SWITCH.into())) == 1) {
+                    crate::mpvvideo::install(context);
+                }
                 // Do Not Track and Global Privacy Control, as the headers say (web.rs).
                 let (mut retval, mut exception) = (None, None);
                 context.eval(Some(&crate::web::PRIVACY_JS.into()), Some(&"salir://privacy.js".into()), 1, Some(&mut retval), Some(&mut exception));
@@ -703,6 +711,13 @@ wrap_client! {
 
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::mpvvideo::NOTE {
+                let url = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
+                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                    web.video_note = Some((url, std::time::Instant::now()));
+                }
+                return 1;
+            }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::COPIED {
                 let text = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
                 if let Some(web) = &mut self.shared.state.borrow_mut().web {
