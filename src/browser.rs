@@ -128,6 +128,10 @@ wrap_app! {
             // desktop's keyring: one that isn't open yet as salir starts (after a reboot) would
             // leave every cookie unreadable, every site logged out.
             command_line.append_switch_with_value(Some(&"password-store".into()), Some(&"basic".into()));
+            // Video frames not in GPU memory buffers (dmabufs) of Chromium's own: on NVIDIA's driver
+            // their mapping fails now and then ("Failed to map NvKmsKapiMemory"), and the process
+            // using them dies (Chromium's GPU process: SIGTRAP; Brave's tabs did too, till this).
+            command_line.append_switch(Some(&"disable-gpu-memory-buffer-video-frames".into()));
             // SALIR_CHROMIUM_FLAGS="name=value name": Chromium's own switches, passed on.
             for switch in std::env::var("SALIR_CHROMIUM_FLAGS").unwrap_or_default().split_whitespace() {
                 let switch = switch.trim_start_matches('-');

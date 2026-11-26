@@ -1288,6 +1288,27 @@ impl ApplicationHandler<Event> for App {
         if w.capture.is_some() && direct_input(w, &event) {
             return;
         }
+        // Esc, the window in fullscreen by its page's asking (a video's button): out of it, as a
+        // browser has it (the page, its web views told; the key not theirs).
+        if let WindowEvent::KeyboardInput { event: k, .. } = &event
+            && w.fullscreen
+            && k.state == ElementState::Pressed
+            && k.logical_key == Key::Named(NamedKey::Escape)
+        {
+            w.fullscreen = false;
+            if let Some(window) = w.window() {
+                window.set_fullscreen(None);
+            }
+            if let Some(page) = &w.page {
+                page.exit_fullscreen();
+            }
+            for e in &w.embeds {
+                if let Imp::Web { page, .. } = &e.imp {
+                    page.exit_fullscreen();
+                }
+            }
+            return;
+        }
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = &event {
             for e in &w.embeds {
                 if let Imp::Web { page, shared, .. } = &e.imp {
