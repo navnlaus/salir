@@ -682,6 +682,25 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // A link a web view's page opens elsewhere (middle-clicked, Ctrl+clicked: a tab, behind or
+        // in front; Shift: a window): the app's to open ({"openUrl": {url, disposition}}), not this
+        // page sent there (CEF's own way, as nothing else would take it).
+        fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, target_url: Option<&CefString>, target_disposition: WindowOpenDisposition, _user_gesture: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
+            let Some(shared) = &self.shared else { return 0 };
+            let how = match target_disposition {
+                WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
+                WindowOpenDisposition::NEW_FOREGROUND_TAB => "tab",
+                WindowOpenDisposition::NEW_WINDOW | WindowOpenDisposition::NEW_POPUP => "window",
+                _ => return 0, // (this page, as it is)
+            };
+            let url = target_url.map(|u| u.to_string()).unwrap_or_default();
+            trace!("a link opened elsewhere ({how}): {url}");
+            if let Some(web) = &mut shared.state.borrow_mut().web {
+                web.events.push(serde_json::json!({ "openUrl": { "url": url, "disposition": how } }));
+            }
+            1
+        }
+
         // A popup's page going to where the lists' popup rules say no popup goes (opened blank,
         // then sent to an ad's address): closed.
         fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _user_gesture: ::std::os::raw::c_int, _is_redirect: ::std::os::raw::c_int) -> ::std::os::raw::c_int {

@@ -47,6 +47,8 @@
 //! the app's page shows something over it) {"dialog": {id, ok, text}} {"files": {id, paths}}
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
+//! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! (A link it opens elsewhere, middle- or Ctrl-clicked: {"openUrl": {url, disposition}}, the app's to open.)
 //! (the window's: for a page's fullscreen, the app's page laid out for it)
 
 use crate::browser::{PageState, Shared};
@@ -67,6 +69,8 @@ pub struct WebState {
     pub start: Option<String>,
     /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
     pub video_note: Option<(String, Instant)>,
+    /// A popup the app didn't want (discard()): closed as it's made.
+    pub discarded: bool,
     /// The page that opened it, if it's a popup (its address: the lists' popup rules, as it goes on).
     pub opened_by: Option<String>,
     /// Its page's videos mpv plays, drawn by salir where they are (videolayer.rs).
@@ -117,6 +121,12 @@ pub fn set_identity(params: Value) {
 
 /// A web view made: its identity, its profile's privacy settings, then its address (made blank for this).
 pub fn created(shared: &Shared, browser: &Browser) {
+    if shared.state.borrow().web.as_ref().is_some_and(|w| w.discarded) {
+        if let Some(h) = browser.host() {
+            h.close_browser(1);
+        }
+        return;
+    }
     if let Some(h) = browser.host() {
         if let Some(params) = IDENTITY.read().unwrap().clone() {
             let message = json!({ "id": 1, "method": "Emulation.setUserAgentOverride", "params": params }).to_string();
@@ -226,6 +236,19 @@ pub fn context(name: &str) -> Option<RequestContext> {
 /// A page a view opened, for a view to adopt (`id` its "popup" message's).
 pub fn adopt(id: u64) -> Option<Shared> {
     PENDING.with(|p| p.borrow_mut().remove(&id)).map(|(shared, _)| shared)
+}
+
+/// A page a view opened, not wanted (`id` its "popup" message's: the app's done something else
+/// with its address): closed, as soon as it's made if it isn't yet.
+pub fn discard(id: u64) {
+    let Some((shared, _)) = PENDING.with(|p| p.borrow_mut().remove(&id)) else { return };
+    if let Some(web) = &mut shared.state.borrow_mut().web {
+        web.discarded = true;
+    }
+    let browser = shared.state.borrow().browser.clone();
+    if let Some(h) = browser.and_then(|b| b.host()) {
+        h.close_browser(1);
+    }
 }
 
 /// Pages opened that no view adopted in time: closed.
@@ -789,6 +812,10 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         h.ime_commit_text(Some(&text.into()), Some(&Range { from: u32::MAX, to: u32::MAX }), 0);
     }
     // The video last right-clicked: its stats over it, or not (every frame told: it may be in one).
+    // A popup it opened, not wanted (the app's done something else with its address).
+    if let Some(id) = m.get("discardPopup").and_then(Value::as_u64) {
+        discard(id);
+    }
     // (Tests, with SALIR_TEST_EVAL=1 only: {evalTest: {code, frame}}, a script run in the frames
     // whose address has `frame` in it, every one if none.)
     if let Some(t) = m.get("evalTest")
