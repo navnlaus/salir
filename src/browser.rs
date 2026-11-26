@@ -227,13 +227,20 @@ wrap_render_process_handler! {
                 let (path, mpv) = web.unwrap_or_default();
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let Some(context) = context else { return };
+                // (SALIR_INJECT_TEST=none|nompv|noprivacy: tests, what's put in pages left out.)
+                let test = std::env::var("SALIR_INJECT_TEST").unwrap_or_default();
+                if test == "none" {
+                    return;
+                }
                 // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
-                if mpv {
+                if mpv && test != "nompv" {
                     crate::mpvvideo::install(context);
                 }
                 // Do Not Track and Global Privacy Control, as the headers say (web.rs).
                 let (mut retval, mut exception) = (None, None);
-                context.eval(Some(&crate::web::PRIVACY_JS.into()), Some(&"salir://privacy.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                if test != "noprivacy" {
+                    context.eval(Some(&crate::web::PRIVACY_JS.into()), Some(&"salir://privacy.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                }
                 if let Some(path) = path
                     && let Some(code) = crate::cosmetic::script_for(&path, &url)
                 {

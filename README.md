@@ -145,14 +145,19 @@ each frame's due: the page's thread isn't in the way (a busy page, Twitch's scri
 30 to 300 ms at a time, held each frame given to it). A live stream's as browsers have it: its
 duration Infinity (Twitch's player paused one that had an end). The stats overlay lists the last
 minute's stutters (a new frame drawn later than the video's cadence allows); `SALIR_MPV_DEBUG=1`,
-each told on stderr too. `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
+each told on stderr too. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
+`SALIR_INJECT_TEST=none|nompv|noprivacy`: what salir puts in web pages left out (is it what a
+site trips on?). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
 display sync), not by the sound. Its place is told in the page's pixels (its zoom too); a frame's
 video, another site's too, placed by its parents (each tells the frame under it where it is:
 postMessage, unseen by the page's own listeners). As the page scrolls (Chromium's compositor, at
 once; the page's script a frame or two later) it's moved with the scroll CEF tells, and, while
 scrolling, to where its key colour's edges are found in each frame painted (a few columns of it
 read back); the key colour itself anywhere else on such a page drawn clear (a box scrolled, an
-animation: a gap for a frame, not pink). The element's poster shown till mpv has the video's
+animation: a gap for a frame, not pink). A player that feeds its own HLS stream to the element in
+pieces (hls.js: Media Source) in H.264 is told it can (the playlist it fetched noted), given
+stand-ins for its H.264 buffers (taking what's appended, playing nothing), and mpv plays the
+playlist into the element (not on YouTube: its VP9 and AV1 Chromium plays). The element's poster shown till mpv has the video's
 size; its picture-in-picture refused, and the video drawn into a canvas nothing (its frame here
 is the key colour). Off-screen pages (composited windows', web views') run at their screen's
 refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:

@@ -121,6 +121,90 @@
     }
   }
 
+  // ---------------------------------------------------------------- Media Source
+
+  // Players that fetch an HLS stream themselves and feed its pieces to the element (hls.js: Media
+  // Source), in H.264: Chromium here can't, and the player, told so, gives up ("no playable
+  // source"). Said to be playable; the playlist the page fetched noted; and the element given a
+  // Media Source buffer of that kind gets a stand-in (taking what's appended, playing nothing),
+  // mpv playing the playlist into the element instead (the master playlist: its own choice of
+  // quality). Not on YouTube (its own codecs played: VP9, AV1; H.264 claimed, it'd choose it).
+  const H264 = /avc1|avc3|mp4a|hev1|hvc1/i;
+  const playlists = []; // [{url, master, at}], the newest last
+  const heard = (url, text) => {
+    if (typeof text !== "string" || !text.startsWith("#EXTM3U") || !/^https?:/i.test(url)) return;
+    playlists.push({ url, master: text.includes("#EXT-X-STREAM-INF"), at: performance.now() });
+    if (playlists.length > 20) playlists.shift();
+  };
+  const playlist = () => [...playlists].reverse().find((p) => p.master)?.url ?? playlists.at(-1)?.url;
+  const XHR = XMLHttpRequest.prototype, xhrOpen = XHR.open;
+  XHR.open = function (...args) {
+    this.addEventListener("load", () => {
+      try {
+        if (this.responseType === "" || this.responseType === "text") heard(this.responseURL, this.responseText);
+      } catch { /* not text */ }
+    });
+    return xhrOpen.apply(this, args);
+  };
+  const nativeFetch = globalThis.fetch;
+  globalThis.fetch = function (...args) {
+    return nativeFetch.apply(this, args).then((res) => {
+      const type = res.headers.get("content-type") || "", size = Number(res.headers.get("content-length") || 0);
+      if (/mpegurl|text\/|octet-stream|^$/i.test(type) && !/video|audio|image/i.test(type) && (!size || size < 1 << 20)) res.clone().text().then((t) => heard(res.url, t), () => {});
+      return res;
+    });
+  };
+  const MS = globalThis.MediaSource;
+  const youtube = /(^|\.)(youtube\.com|youtube-nocookie\.com|googlevideo\.com)$/.test(location.hostname);
+  if (MS && !youtube) {
+    const supported = MS.isTypeSupported.bind(MS), add = MS.prototype.addSourceBuffer, objectURL = URL.createObjectURL;
+    MS.isTypeSupported = (type) => supported(type) || H264.test(String(type));
+    const sources = new Map(); // blob: address -> its Media Source
+    URL.createObjectURL = function (o) {
+      const u = objectURL.call(URL, o);
+      if (o instanceof MS) sources.set(u, new WeakRef(o));
+      return u;
+    };
+    MS.prototype.addSourceBuffer = function (type) {
+      if (supported(type) || !H264.test(String(type))) return add.call(this, type);
+      const url = playlist();
+      if (!url) throw new DOMException(`${type} isn't supported`, "NotSupportedError");
+      // Its element: the one whose source is this Media Source's address.
+      const at = [...sources].find(([, ms]) => ms.deref() === this)?.[0];
+      const el = at && [...document.querySelectorAll("video"), ...[...roots].flatMap((r) => [...r.querySelectorAll("video")])].find((v) => nativeSrc.get.call(v) === at);
+      if (el && !players.has(el)) takeOver(el, url, true);
+      return stand(this, el);
+    };
+  }
+  const roots = new Set(); // shadow roots made (their videos)
+  // A stand-in Media Source buffer: what's appended taken, its events as a real one's, its
+  // buffered its element's.
+  function stand(ms, el) {
+    const b = new EventTarget();
+    const fire = (type) => {
+      const e = new Event(type);
+      b.dispatchEvent(e);
+      b["on" + type]?.call(b, e);
+    };
+    const op = () => {
+      if (b.updating) throw new DOMException("still updating", "InvalidStateError");
+      b.updating = true;
+      setTimeout(() => {
+        fire("updatestart");
+        b.updating = false;
+        fire("update");
+        fire("updateend");
+      }, 0);
+    };
+    Object.assign(b, {
+      updating: false, mode: "segments", timestampOffset: 0, appendWindowStart: 0, appendWindowEnd: Infinity,
+      onupdatestart: null, onupdate: null, onupdateend: null, onerror: null, onabort: null,
+      appendBuffer: op, remove: op, abort() {}, changeType() {},
+    });
+    Object.defineProperty(b, "buffered", { get: () => ranges(el && players.get(el) ? buffered(players.get(el)) : []) });
+    return b;
+  }
+
   // What mpv plays that Chromium here doesn't: said to be playable, so players give it to the element.
   M.canPlayType = function (type) {
     const t = String(type).toLowerCase();
@@ -154,6 +238,7 @@
   const attachShadow = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (init) {
     const root = attachShadow.call(this, init);
+    roots.add(root);
     root.addEventListener("error", onError, true);
     for (const type of EVENTS) root.addEventListener(type, hideNative, true);
     return root;
@@ -177,13 +262,15 @@
   const ranges = (list) => ({ length: list.length, start: (i) => list[i][0], end: (i) => list[i][1] });
   const num = (v) => (v === undefined || v === "" ? NaN : Number(v));
 
-  function takeOver(el, url) {
+  // `mse`: its player's Media Source left attached (stand-in buffers: playlists, below), the key
+  // colour its background, not a frame.
+  function takeOver(el, url, mse = false) {
     const id = mpv.create(url, location.href, navigator.userAgent);
     if (id < 0) return;
-    const gen = new MediaStreamTrackGenerator({ kind: "video" });
-    const writer = gen.writable.getWriter();
+    const gen = mse ? null : new MediaStreamTrackGenerator({ kind: "video" });
+    const writer = gen?.writable.getWriter();
     const p = {
-      id, url, el, time: 0, duration: NaN, paused: true, ended: false, volume: el.volume, muted: el.muted, rate: 1,
+      id, url, el, mse, background: mse ? [el.style.getPropertyValue("background-color"), el.style.getPropertyPriority("background-color")] : null, time: 0, duration: NaN, paused: true, ended: false, volume: el.volume, muted: el.muted, rate: 1,
       w: 0, h: 0, ready: 0, seeking: false, cacheEnd: 0, firing: false, gone: false, waiting: false, lastTime: -1, lastState: 0,
       fire(type) {
         p.firing = true;
@@ -244,7 +331,7 @@
     def("error", () => p.error ?? null);
     def("videoWidth", () => p.w);
     def("videoHeight", () => p.h);
-    def("buffered", () => ranges(p.cacheEnd > 0 ? [[0, Math.min(p.duration || Infinity, Math.max(p.time, p.cacheEnd))]] : []));
+    def("buffered", () => ranges(buffered(p)));
     def("seekable", () => ranges(Number.isFinite(p.duration) ? [[0, p.duration]] : p.live && p.cacheEnd > 0 ? [[0, p.cacheEnd]] : []));
     def("played", () => ranges(p.time > 0 ? [[0, p.time]] : []));
     def("volume", () => p.volume, (v) => {
@@ -270,11 +357,13 @@
     if (el.hasAttribute("loop")) mpv.set(id, "loop-file", "inf");
 
     // The frames: the element plays the generated track (it's video only, so it may autoplay).
-    nativeSrcObject.set.call(el, new MediaStream([gen]));
     // (The element itself muted, unseen: its track has no sound, mpv plays it; a muted element may
     // play without the user's say, so the frames show at once.)
-    nativeMuted.set.call(el, true);
-    native.play.call(el).catch(() => {});
+    if (gen) {
+      nativeSrcObject.set.call(el, new MediaStream([gen]));
+      nativeMuted.set.call(el, true);
+      native.play.call(el).catch(() => {});
+    }
     p.fire("loadstart");
     if (el.autoplay || el.__salirWantsPlay) p.play();
 
@@ -283,6 +372,10 @@
     // the page shows that colour (videolayer.rs), the site's controls over it as they are. Given
     // again now and then (and as the video's size changes): the element keeps showing it.
     const keyFrame = () => {
+      p.keyAt = performance.now();
+      p.keySize = `${p.w}x${p.h}`;
+      // (Its Media Source attached: nothing drawn by it, its background the key colour.)
+      if (p.mse) return el.style.setProperty("background-color", "rgb(255, 0, 255)", "important");
       const s = Math.min(1, 256 / Math.max(p.w || 16, p.h || 9));
       const w = Math.max(2, Math.round((p.w || 16) * s)), h = Math.max(2, Math.round((p.h || 9) * s));
       const data = new Uint8Array(w * h * 4);
@@ -401,8 +494,18 @@
     live.delete(p);
     players.delete(p.el);
     for (const k of ["src", "currentSrc", "srcObject", "currentTime", "duration", "paused", "ended", "seeking", "readyState", "networkState", "error", "videoWidth", "videoHeight", "buffered", "seekable", "played", "volume", "muted", "playbackRate", "loop", "load"]) delete p.el[k];
-    nativeSrcObject.set.call(p.el, srcObject ?? null);
+    if (p.mse) p.el.style.setProperty("background-color", ...p.background);
+    if (!p.mse || srcObject !== undefined) nativeSrcObject.set.call(p.el, srcObject ?? null);
     if (src) nativeSrc.set.call(p.el, src);
+  }
+
+  // What's buffered, as the element says: mpv's cache. (Its player's Media Source stand-ins: all
+  // of it while mpv plays, so the player stops fetching what mpv fetches itself, however far ahead
+  // it'd buffer; nothing ahead while mpv waits for the network, so it doesn't think playback
+  // stuck and nudge it.)
+  function buffered(p) {
+    if (p.mse) return p.waiting || !(p.ready >= 1) ? [[0, p.time]] : [[0, Number.isFinite(p.duration) ? p.duration : p.time + 3600]];
+    return p.cacheEnd > 0 ? [[0, Math.min(p.duration || Infinity, Math.max(p.time, p.cacheEnd))]] : [];
   }
 
   // A right-click on a video mpv plays (or a site's controls over it): its address to the context

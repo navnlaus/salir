@@ -454,6 +454,16 @@ wrap_resource_request_handler! {
             }
             ReturnValue::CONTINUE
         }
+
+        // SALIR_REQUESTS=1: each request, as it's done, on stderr (its status, size, kind).
+        fn on_resource_load_complete(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, response: Option<&mut Response>, status: UrlrequestStatus, received: i64) {
+            if std::env::var_os("SALIR_REQUESTS").is_none() {
+                return;
+            }
+            let Some(request) = request else { return };
+            let code = response.map_or(0, |r| r.status());
+            eprintln!("request {} {code} {:?} {received} B {:?}: {}", CefString::from(&request.method()), status, request.resource_type(), CefString::from(&request.url()));
+        }
     }
 }
 
