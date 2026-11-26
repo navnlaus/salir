@@ -154,14 +154,17 @@ first clicks) isn't opened; one opened by a link clicked, or a button's own list
 way the app's told (`{popupBlocked: {url, why}}`: it can offer it). salir's replacements in pages
 (page.js's, video.js's) say they're native, as the page's own functions would. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
 `SALIR_INJECT_TEST=none|nopage|nompv|noprivacy`: what salir puts in web pages left out (is it what a
-site trips on?). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
+site trips on?). `SALIR_TEST_EVAL=1`: a view's `{evalTest: {code, frame}}` runs a script in its
+frames whose address has `frame` in it (tests). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
 display sync), not by the sound. Its place is told in the page's pixels (its zoom too); a frame's
 video, another site's too, placed by its parents (each tells the frame under it where it is:
 postMessage, unseen by the page's own listeners). As the page scrolls (Chromium's compositor, at
 once; the page's script a frame or two later) it's moved with the scroll CEF tells, and, while
 scrolling, to where its key colour's edges are found in each frame painted (a few columns of it
 read back); the key colour itself anywhere else on such a page drawn clear (a box scrolled, an
-animation: a gap for a frame, not pink). A player that feeds its own HLS stream to the element in
+animation: a gap for a frame, not pink). mpv asks as a browser does: the page's languages (Accept-Language, as Chrome has them: "en-US,en;q=0.9";
+some servers refuse a request without, a bot's), its user agent, the frame as referrer; an HLS
+playlist's pieces whatever they're named (some disguised: ".image" on an image host). A player that feeds its own HLS stream to the element in
 pieces (hls.js: Media Source) in H.264 is told it can (the playlist it fetched noted), given
 stand-ins for its H.264 buffers (taking what's appended, playing nothing), and mpv plays the
 playlist into the element (not on YouTube: its VP9 and AV1 Chromium plays). The element's poster shown till mpv has the video's

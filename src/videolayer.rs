@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Page → salir: [op, id, a, b, c] (create: url, referrer, user agent; command: its JSON list;
+/// Page → salir: [op, id, a, b, c, d] (create: url, referrer, user agent, languages; command: its JSON list;
 /// set: name, value; place: JSON {video, clip} or ""; destroy).
 pub const MESSAGE: &str = "salir-mpv";
 /// salir → page: [id, state JSON, stats JSON].
@@ -231,7 +231,7 @@ pub struct Video {
 impl Video {
     /// mpv for `url` (http(s) only), its sound playing from here, its picture drawn once there's a
     /// GL context (draw()).
-    pub fn new(frame: &str, id: i32, url: &str, referrer: &str, agent: &str) -> Option<Video> {
+    pub fn new(frame: &str, id: i32, url: &str, referrer: &str, agent: &str, languages: &str) -> Option<Video> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return None;
         }
@@ -248,7 +248,10 @@ impl Video {
                 ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("vo", "libmpv"), ("keep-open", "yes"),
                 ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
                 ("hwdec", "auto"), // (decoded on the GPU, kept there for the renderer: NVDEC's, VA-API's)
-                ("demuxer-lavf-o", "protocol_whitelist=[http,https,tls,tcp,crypto,hls,httpproxy]"), ("load-unsafe-playlists", "no"), // (an HLS playlist's segments: by these protocols only)
+                // (An HLS playlist's segments: by these protocols only, a file of any name: some are
+                // disguised, ".image" on an image host. Its protocols are the network's: no file of
+                // the machine's, which the names' check guards against.)
+                ("demuxer-lavf-o", "protocol_whitelist=[http,https,tls,tcp,crypto,hls,httpproxy],allowed_segment_extensions=ALL,extension_picky=0"), ("load-unsafe-playlists", "no"),
             ] {
                 opt(k, v);
             }
@@ -258,6 +261,21 @@ impl Video {
             if !referrer.is_empty() {
                 opt("referrer", referrer);
             }
+            // The page's languages, as a browser asks for them (some servers refuse a request
+            // without: a bot's): "en-US,en;q=0.9".
+            // (Each with a region followed by its language, as Chrome has them: "en-US" is "en-US,en".)
+            let mut langs: Vec<String> = vec![];
+            for l in languages.split(',').map(str::trim).filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).take(6) {
+                for l in [Some(l), l.split_once('-').map(|(base, _)| base)].into_iter().flatten() {
+                    if !langs.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                        langs.push(l.to_string());
+                    }
+                }
+            }
+            let header = langs.iter().enumerate().map(|(i, l)| if i == 0 { l.to_string() } else { format!("{l};q={:.1}", 1.0 - 0.1 * i as f64) }).collect::<Vec<_>>().join(",");
+            // ("-append": one header, as it is; the list's own form splits at its commas.)
+            let header = format!("Accept-Language: {}", if header.is_empty() { "en-US,en;q=0.9" } else { &header });
+            trace!("mpv video {id}: {header} (the page's: {languages:?})");
             // SALIR_MPV_LOG=path: mpv's log there (verbose). SALIR_MPV_AO=null: no sound (tests).
             // SALIR_MPV_HWDEC: another way to decode. SALIR_MPV_SYNC=display: frames timed by the
             // screen's refreshes (mpv's display sync), not by the sound.
@@ -278,6 +296,12 @@ impl Video {
                 (l.terminate_destroy)(mpv);
                 return None;
             }
+            // ("change-list": one header, as it is; the option's own form splits at its commas, and
+            // its "-append" isn't libmpv's.)
+            let (cl, name, add, h) = (cstr("change-list"), cstr("http-header-fields"), cstr("append"), cstr(&header));
+            let args = [cl.as_ptr(), name.as_ptr(), add.as_ptr(), h.as_ptr(), std::ptr::null()];
+            (l.command)(mpv, args.as_ptr());
+            trace!("mpv video {id}: headers {:?}", get(l, mpv, "http-header-fields"));
             let shared = Arc::new(Shared { inner: Mutex::new(Inner::default()) });
             let state_thread = {
                 let (h, shared) = (Handle(mpv), shared.clone());
@@ -642,13 +666,14 @@ fn state_thread(mpv: Handle, shared: Arc<Shared>) {
 }
 
 /// A message from a web view's page (its frame `frame`) about its video `id` (MESSAGE).
-pub fn message(shared: &crate::browser::Shared, frame: &str, op: &str, id: i32, a: &str, b: &str, c: &str) {
+#[allow(clippy::too_many_arguments)]
+pub fn message(shared: &crate::browser::Shared, frame: &str, op: &str, id: i32, a: &str, b: &str, c: &str, d: &str) {
     let mut st = shared.state.borrow_mut();
     let Some(web) = &mut st.web else { return };
     let found = web.videos.iter().position(|v| v.frame == frame && v.id == id);
     match (op, found) {
         ("create", None) => {
-            if let Some(v) = Video::new(frame, id, a, b, c) {
+            if let Some(v) = Video::new(frame, id, a, b, c, d) {
                 web.videos.push(v);
                 st.painted = true; // (drawn: its renderer made there)
             }

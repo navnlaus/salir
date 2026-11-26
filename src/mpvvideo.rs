@@ -31,6 +31,10 @@ thread_local! {
 
 // To salir: `op` for video `id` (and what it takes), from the page's frame running this script.
 fn send(op: &str, id: i32, a: &str, b: &str, c: &str) {
+    send4(op, id, a, b, c, "");
+}
+
+fn send4(op: &str, id: i32, a: &str, b: &str, c: &str, d: &str) {
     let Some(frame) = v8_context_get_current_context().and_then(|c| c.frame()) else { return };
     let Some(mut msg) = process_message_create(Some(&MESSAGE.into())) else { return };
     if let Some(args) = msg.argument_list() {
@@ -39,6 +43,7 @@ fn send(op: &str, id: i32, a: &str, b: &str, c: &str) {
         args.set_string(2, Some(&a.into()));
         args.set_string(3, Some(&b.into()));
         args.set_string(4, Some(&c.into()));
+        args.set_string(5, Some(&d.into()));
     }
     frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
 }
@@ -73,7 +78,7 @@ wrap_v8_handler! {
                             id
                         });
                         STATES.with(|st| st.borrow_mut().insert(id, ("null".into(), "{}".into())));
-                        send("create", id, &url, &s(1), &s(2));
+                        send4("create", id, &url, &s(1), &s(2), &s(3)); // (and its languages)
                         v8_value_create_int(id)
                     }
                 }

@@ -268,7 +268,7 @@
   // `mse`: its player's Media Source left attached (stand-in buffers: playlists, below), the key
   // colour its background, not a frame.
   function takeOver(el, url, mse = false) {
-    const id = mpv.create(url, location.href, navigator.userAgent);
+    const id = mpv.create(url, location.href, navigator.userAgent, (navigator.languages ?? [navigator.language]).join(","));
     if (id < 0) return;
     const gen = mse ? null : new MediaStreamTrackGenerator({ kind: "video" });
     const writer = gen?.writable.getWriter();

@@ -789,6 +789,23 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         h.ime_commit_text(Some(&text.into()), Some(&Range { from: u32::MAX, to: u32::MAX }), 0);
     }
     // The video last right-clicked: its stats over it, or not (every frame told: it may be in one).
+    // (Tests, with SALIR_TEST_EVAL=1 only: {evalTest: {code, frame}}, a script run in the frames
+    // whose address has `frame` in it, every one if none.)
+    if let Some(t) = m.get("evalTest")
+        && std::env::var_os("SALIR_TEST_EVAL").is_some()
+    {
+        let code = t.get("code").and_then(Value::as_str).unwrap_or("");
+        let want = t.get("frame").and_then(Value::as_str).unwrap_or("");
+        let mut ids = CefStringList::new();
+        browser.frame_identifiers(Some(&mut ids));
+        for id in ids {
+            if let Some(f) = browser.frame_by_identifier(Some(&id.as_str().into()))
+                && CefString::from(&f.url()).to_string().contains(want)
+            {
+                f.execute_java_script(Some(&code.into()), Some(&"salir://test.js".into()), 1);
+            }
+        }
+    }
     if m.get("videoStats").is_some() {
         let mut ids = CefStringList::new();
         browser.frame_identifiers(Some(&mut ids));

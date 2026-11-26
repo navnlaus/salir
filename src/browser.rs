@@ -866,7 +866,7 @@ wrap_client! {
                 let frame_id = frame.as_ref().map(|f| CefString::from(&f.identifier()).to_string()).unwrap_or_default();
                 let Some(args) = message.argument_list() else { return 1 };
                 let s = |i: usize| CefString::from(&args.string(i)).to_string();
-                crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4));
+                crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4), &s(5));
                 return 1;
             }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::POPUP_BLOCKED {
