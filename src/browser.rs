@@ -180,19 +180,27 @@ wrap_render_process_handler! {
                 let cosmetic = CefString::from(&extra.string(Some(&crate::cosmetic::SWITCH.into()))).to_string();
                 let mpv = extra.bool(Some(&crate::mpvvideo::SWITCH.into())) == 1;
                 WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), mpv)));
+                crate::notify::page_created(browser.identifier(), CefString::from(&extra.string(Some(&crate::notify::SWITCH.into()))).to_string());
             }
         }
 
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 WEB_PAGES.with(|w| w.borrow_mut().remove(&browser.identifier()));
+                crate::notify::page_destroyed(browser.identifier());
             }
         }
 
         // A web page's selection asked for (web.rs: copy, cut): its text sent back.
-        fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
+        fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
             let name = CefString::from(&message.name()).to_string();
+            if name == crate::notify::DECIDED {
+                if let (Some(b), Some(a)) = (browser, message.argument_list()) {
+                    crate::notify::page_decided(b.identifier(), CefString::from(&a.string(0)).to_string());
+                }
+                return 1;
+            }
             if name == crate::mpvvideo::STATE {
                 if let Some(a) = message.argument_list() {
                     crate::mpvvideo::received(a.int(0), &CefString::from(&a.string(1)).to_string(), &CefString::from(&a.string(2)).to_string());
@@ -244,6 +252,10 @@ wrap_render_process_handler! {
                     global.set_value_bykey(Some(&"__salirPopupBlocked".into()), Some(&mut f), V8Propertyattribute::default());
                     let (mut retval, mut exception) = (None, None);
                     context.eval(Some(&crate::web::PAGE_JS.into()), Some(&"salir://page.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                }
+                // Web notifications, the app's (notify.rs).
+                if test != "nonotify" {
+                    crate::notify::install(context);
                 }
                 // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
                 if mpv && test != "nompv" {
@@ -920,6 +932,18 @@ wrap_client! {
                 let Some(args) = message.argument_list() else { return 1 };
                 let s = |i: usize| CefString::from(&args.string(i)).to_string();
                 crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4), &s(5));
+                return 1;
+            }
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::notify::MESSAGE {
+                let frame_id = frame.as_ref().map(|f| CefString::from(&f.identifier()).to_string()).unwrap_or_default();
+                let Some(args) = message.argument_list() else { return 1 };
+                let (op, data) = (CefString::from(&args.string(0)).to_string(), CefString::from(&args.string(1)).to_string());
+                if let Some(web) = &mut self.shared.state.borrow_mut().web
+                    && let Some(event) = crate::notify::from_page(&op, &data, &frame_id, &mut web.notified)
+                {
+                    trace!("notification: {event}");
+                    web.events.push(event);
+                }
                 return 1;
             }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::POPUP_BLOCKED {

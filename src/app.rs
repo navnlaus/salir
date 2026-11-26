@@ -674,6 +674,10 @@ impl App {
             if let Some(identity) = options.get("identity").filter(|v| v.is_object()) {
                 crate::web::set_identity(identity.clone());
             }
+            // Web notifications decided, by origin (notify.rs): its pages know as they start.
+            if let Some(Value::Object(d)) = options.get("notifications") {
+                crate::notify::decide(None, d);
+            }
             let adopt = options.get("adopt").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
             let (page, shared) = match adopt {
                 Some(n) => {

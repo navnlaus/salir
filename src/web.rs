@@ -48,6 +48,8 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! {"notifications": {origin: bool | null}} {"notificationEvent": {id, type}} (web
+//! notifications: notify.rs; and "notifications" as it's made, the decisions kept)
 //! (handOff: true, as it's made: its downloads, and magnet: links, the app's: {"handOff": {url,
 //! name, mime, size}}, not downloaded here; {download: url}, one the app asks for, is.)
 //! (A link it opens elsewhere, middle- or Ctrl-clicked: {"openUrl": {url, disposition}}, the app's to open.)
@@ -74,6 +76,8 @@ pub struct WebState {
     /// Downloads handed to the app ("handOff"), and those it's asked for here itself ({download}).
     pub hand_off: bool,
     pub downloading: HashSet<String>,
+    /// Web notifications shown: by id, the frame each is from (notify.rs: its click told there).
+    pub notified: HashMap<String, String>,
     /// A popup the app didn't want (discard()): closed as it's made.
     pub discarded: bool,
     /// The page that opened it, if it's a popup (its address: the lists' popup rules, as it goes on).
@@ -317,6 +321,7 @@ pub fn extra_info() -> Option<DictionaryValue> {
         d.set_string(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
     }
     d.set_bool(Some(&crate::mpvvideo::SWITCH.into()), mpv_video() as i32);
+    d.set_string(Some(&crate::notify::SWITCH.into()), Some(&crate::notify::decided().as_str().into()));
     Some(d)
 }
 
@@ -734,6 +739,15 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         if let Some(f) = &frame {
             f.load_url(Some(&url.into()));
         }
+    }
+    if let Some(Value::Object(d)) = m.get("notifications") {
+        crate::notify::decide(Some(&browser), d);
+    }
+    if let Some(e) = m.get("notificationEvent")
+        && let (Some(id), Some(kind)) = (e.get("id").and_then(Value::as_str), e.get("type").and_then(Value::as_str))
+        && let Some(web) = &mut shared.state.borrow_mut().web
+    {
+        crate::notify::event(Some(&browser), id, kind, &mut web.notified);
     }
     if m.get("back").is_some() {
         browser.go_back();

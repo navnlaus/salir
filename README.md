@@ -151,9 +151,16 @@ address, as it's opened or as it goes there; and every web page is given first
 ([src/page.js](src/page.js)) a guard against popunders: a tab or window opened while a listener
 for clicks on the whole page runs (window, document, body: an ad script's, opening at the page's
 first clicks) isn't opened; one opened by a link clicked, or a button's own listener, is. Either
-way the app's told (`{popupBlocked: {url, why}}`: it can offer it). salir's replacements in pages
-(page.js's, video.js's) say they're native, as the page's own functions would. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
-`SALIR_INJECT_TEST=none|nopage|nompv|noprivacy`: what salir puts in web pages left out (is it what a
+way the app's told (`{popupBlocked: {url, why}}`: it can offer it). Web notifications
+([src/notify.js](src/notify.js), [src/notify.rs](src/notify.rs): Chromium shows none here) are
+the app's: a page asking (`Notification.requestPermission`) tells it `{notificationAsk: {origin}}`,
+its answer `{notifications: {origin: true | false | null}}` (also an option as the view's made: the
+decisions kept, every page told as it starts); a notification shown, `{notification: {id, origin,
+title, body, icon, tag, silent, requireInteraction}}` (the app's to show: the desktop's), closed by
+the page, `{notificationClose: {id}}`; its click or close, `{notificationEvent: {id, type}}` to the
+view. salir's replacements in pages (page.js's, video.js's, notify.js's) say they're native, as
+the page's own functions would. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
+`SALIR_INJECT_TEST=none|nopage|nompv|noprivacy|nonotify`: what salir puts in web pages left out (is it what a
 site trips on?). `SALIR_TEST_EVAL=1`: a view's `{evalTest: {code, frame}}` runs a script in its
 frames whose address has `frame` in it (tests). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
 display sync), not by the sound. Its place is told in the page's pixels (its zoom too); a frame's
