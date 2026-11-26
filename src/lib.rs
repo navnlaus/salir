@@ -19,6 +19,7 @@
 mod app;
 mod browser;
 mod control;
+mod cosmetic;
 mod embed;
 mod gpu;
 mod keys;

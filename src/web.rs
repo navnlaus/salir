@@ -16,6 +16,12 @@
 //!   blocklist  a file of hosts whose requests are refused, but a page's own address (a
 //!              hosts file: "0.0.0.0 ads.example.com", or a host a line, "||host^" too;
 //!              every view's, the last one given): a host's subdomains with it
+//!   filters    a filter list's file (Adblock Plus / uBlock Origin syntax: EasyList's,
+//!              uBlock's; their !#include and !#if done already): its network rules
+//!              decide which requests are refused (Brave's engine, adblock-rust); read in
+//!              the background, every view's, the last one given
+//!   cosmetic   what pages are given as they start (cosmetic.rs: scriptlets, elements
+//!              hidden), a JSON file: every view's
 //!
 //! Messages from the view: {"address": url} {"title": text} {"icons": [url]}
 //! {"loading": bool, "back": bool, "forward": bool} {"progress": 0..1} {"status": text}
@@ -170,6 +176,78 @@ pub const WEB_MARK: &str = "salir-web";
 // ---------------------------------------------------------------- blocking
 
 static BLOCKLIST: RwLock<Option<(PathBuf, Arc<HashSet<String>>)>> = RwLock::new(None);
+// The filter list's rules (adblock-rust's engine): from which file, as it was then.
+type Filters = (PathBuf, Option<std::time::SystemTime>, Arc<std::sync::Mutex<adblock::Engine>>);
+static FILTERS: RwLock<Option<Filters>> = RwLock::new(None);
+static FILTERS_LOADING: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static COSMETIC: RwLock<Option<String>> = RwLock::new(None);
+
+/// The filter list at `path`'s network rules used from now on (once they're read: in the
+/// background; the same file unchanged, kept).
+pub fn set_filters(path: &Path) {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if FILTERS.read().unwrap().as_ref().is_some_and(|(p, t, _)| p == path && *t == mtime) {
+        return;
+    }
+    {
+        let mut loading = FILTERS_LOADING.lock().unwrap();
+        if loading.as_deref() == Some(path) {
+            return;
+        }
+        *loading = Some(path.to_path_buf());
+    }
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut set = adblock::lists::FilterSet::new(false);
+                let opts = adblock::lists::ParseOptions { rule_types: adblock::lists::RuleTypes::NetworkOnly, ..Default::default() };
+                set.add_filter_list(text, opts);
+                let engine = adblock::Engine::new_with_filter_set(set);
+                trace!("filters {}: read in {} ms", path.display(), started.elapsed().as_millis());
+                *FILTERS.write().unwrap() = Some((path.clone(), mtime, Arc::new(std::sync::Mutex::new(engine))));
+            }
+            Err(e) => eprintln!("salir: filters {}: {e}", path.display()),
+        }
+        *FILTERS_LOADING.lock().unwrap() = None;
+    });
+}
+
+/// The file of what pages are given as they start (cosmetic.rs), for page processes started from
+/// now on (browser.rs: on_before_child_process_launch).
+pub fn set_cosmetic(path: &str) {
+    *COSMETIC.write().unwrap() = Some(path.to_string());
+}
+
+pub fn cosmetic_path() -> Option<String> {
+    COSMETIC.read().unwrap().clone()
+}
+
+// adblock-rust's names for a request's kind.
+fn request_type(t: ResourceType) -> &'static str {
+    match t {
+        ResourceType::MAIN_FRAME => "document",
+        ResourceType::SUB_FRAME => "subdocument",
+        ResourceType::STYLESHEET => "stylesheet",
+        ResourceType::SCRIPT | ResourceType::WORKER | ResourceType::SHARED_WORKER | ResourceType::SERVICE_WORKER => "script",
+        ResourceType::IMAGE | ResourceType::FAVICON => "image",
+        ResourceType::FONT_RESOURCE => "font",
+        ResourceType::OBJECT | ResourceType::PLUGIN_RESOURCE => "object",
+        ResourceType::MEDIA => "media",
+        ResourceType::XHR => "xmlhttprequest",
+        ResourceType::PING => "ping",
+        ResourceType::CSP_REPORT => "csp_report",
+        _ => "other",
+    }
+}
+
+// Refused by the filter list's rules: a request for `url`, of kind `kind`, from a page at `source`.
+fn filtered(url: &str, source: &str, kind: &str, method: &str) -> bool {
+    let Some(engine) = FILTERS.read().unwrap().as_ref().map(|(_, _, e)| e.clone()) else { return false };
+    let Ok(request) = adblock::request::Request::new(url, source, kind, method) else { return false };
+    engine.lock().unwrap().check_network_request(&request).should_block()
+}
 
 /// Requests to the hosts in `path` refused from now on (read once: the same path again, kept).
 pub fn set_blocklist(path: &Path) {
@@ -239,7 +317,13 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE; // (a page asked for itself: shown, whatever it is)
             }
             let url = CefString::from(&request.url()).to_string();
-            if blocked(&url) {
+            // (The page it's for: its first party; else what asked for it.)
+            let mut source = CefString::from(&request.first_party_for_cookies()).to_string();
+            if source.is_empty() {
+                source = CefString::from(&request.referrer_url()).to_string();
+            }
+            let method = CefString::from(&request.method()).to_string();
+            if blocked(&url) || filtered(&url, &source, request_type(request.resource_type()), &method) {
                 trace!("blocked {url}");
                 return ReturnValue::CANCEL;
             }
@@ -248,9 +332,9 @@ wrap_resource_request_handler! {
     }
 }
 
-/// Requests' handler for views: the blocklist's, once there is one.
+/// Requests' handler for views: the blocklist's and the filters', once there are either.
 pub fn request_handler() -> Option<ResourceRequestHandler> {
-    BLOCKLIST.read().unwrap().is_some().then(Blocker::new)
+    (BLOCKLIST.read().unwrap().is_some() || FILTERS.read().unwrap().is_some()).then(Blocker::new)
 }
 
 // ---------------------------------------------------------------- handlers

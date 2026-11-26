@@ -596,6 +596,12 @@ impl App {
             if let Some(path) = opt("blocklist") {
                 crate::web::set_blocklist(std::path::Path::new(path));
             }
+            if let Some(path) = opt("filters") {
+                crate::web::set_filters(std::path::Path::new(path));
+            }
+            if let Some(path) = opt("cosmetic") {
+                crate::web::set_cosmetic(path);
+            }
             let adopt = options.get("adopt").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
             let (page, shared) = match adopt {
                 Some(n) => {

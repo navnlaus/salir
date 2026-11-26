@@ -118,7 +118,11 @@ tab.send({ go: "https://…" });   // {back} {forward} {reload} {stop} {zoom} {f
 A page it opens (`window.open`, a link to a new tab) is a page of its own, its opener
 its (a sign-in's popup answers it), shown when a web view adopts it
 (`salir.embed(el, "web", { adopt: id })`, the `popup` message's id). `blocklist`: a
-hosts file whose requests are refused. [src/web.rs](src/web.rs) has it all.
+hosts file whose requests are refused; `filters`: a filter list (EasyList's, uBlock
+Origin's syntax) whose network rules refuse requests (Brave's engine, adblock-rust);
+`cosmetic`: a JSON file of scriptlets and hidden elements, by site, given to each web page
+before its own scripts run ([src/cosmetic.rs](src/cosmetic.rs)). [src/web.rs](src/web.rs)
+has the rest.
 
 And messages with the app:
 

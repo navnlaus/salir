@@ -10,6 +10,9 @@ publish = false
 # CEF's C API, bindings only ("dox": not cef-rs's build script, which downloads a CEF
 # of its own; the Makefile fetches salir's, build.rs links it).
 cef = { version = "=154.5.0", default-features = false, features = ["dox"] }
+# Web views' ad blocking: Brave's engine (its lists' rules: EasyList's, uBlock Origin's). Not
+# "single-thread": requests are checked on CEF's IO thread.
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 wgpu = "30"
 winit = "0.30"
 pollster = "0.4"

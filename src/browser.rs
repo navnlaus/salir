@@ -151,6 +151,13 @@ wrap_browser_process_handler! {
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
             crate::app::schedule_pump(delay_ms);
         }
+
+        // A page process: where web pages' scriptlets and hidden elements are (cosmetic.rs).
+        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+            if let (Some(cl), Some(path)) = (command_line, crate::web::cosmetic_path()) {
+                cl.append_switch_with_value(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
+            }
+        }
     }
 }
 
@@ -177,8 +184,17 @@ wrap_render_process_handler! {
             }
         }
 
-        fn on_context_created(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
+        fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             if browser.is_none_or(|b| WEB_PAGES.with(|w| w.borrow().contains(&b.identifier()))) {
+                // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
+                let path = command_line_get_global().map(|c| CefString::from(&c.switch_value(Some(&crate::cosmetic::SWITCH.into()))).to_string()).filter(|p| !p.is_empty());
+                let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
+                if let (Some(path), Some(context)) = (path, context)
+                    && let Some(code) = crate::cosmetic::script_for(&path, &url)
+                {
+                    let (mut retval, mut exception) = (None, None);
+                    context.eval(Some(&code.as_str().into()), Some(&"salir://cosmetic.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                }
                 return;
             }
             let Some(context) = context else { return };
