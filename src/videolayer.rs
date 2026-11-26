@@ -1,0 +1,608 @@
+//! Video Chromium can't play (H.264, AAC, HEVC: CEF's builds have no such codecs), played by mpv
+//! in salir's own process and drawn by salir where the page's <video> is: not through the page.
+//! (A page's thread, busy with its scripts — Twitch's, 30 to 300 ms at a time — held each frame
+//! given to it; a browser's own video doesn't wait on it either.)
+//!
+//! The page's <video> (video.js, mpvvideo.rs: the page's side) shows one frame of the key colour,
+//! KEY, and says where it is; salir draws mpv's picture there, under the page, and the page's
+//! pixels there of that colour are drawn as clear (gpu.rs: a layer's keys): the site's controls
+//! over the video still drawn over it, its grey see-through ones (a control bar's shadow, white
+//! icons, text) blended with it as they'd be. mpv renders with OpenGL in salir's context (gl.rs),
+//! into buffers wgpu draws from (no copy), at each screen refresh it has a new frame for.
+//!
+//! The page asks (process messages, MESSAGE: create, command, set, place, destroy) and is told
+//! mpv's state (STATE, every 100 ms) by the web view whose page it is (web.rs: WebState.videos).
+//! mpv opens http(s) addresses only (no files, no scripts, no config, no yt-dlp).
+
+use crate::gl::{Buffer, Gl};
+use crate::gpu::{Gpu, Layer};
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Page → salir: [op, id, a, b, c] (create: url, referrer, user agent; command: its JSON list;
+/// set: name, value; place: JSON {video, clip} or ""; destroy).
+pub const MESSAGE: &str = "salir-mpv";
+/// salir → page: [id, state JSON, stats JSON].
+pub const STATE: &str = "salir-mpv-state";
+/// The key colour the page's <video> shows where mpv's picture goes (RGB, 0–255): magenta.
+// (The key colour: magenta, 255, 0, 255: video.js shows it, gpu.rs makes it clear.)
+
+// libmpv's functions (client.h, render.h), loaded at run time: salir needs no libmpv to build.
+struct Lib {
+    create: unsafe extern "C" fn() -> *mut c_void,
+    set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
+    command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
+    set_property_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
+    get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
+    wait_event: unsafe extern "C" fn(*mut c_void, f64) -> *mut Event,
+    wakeup: unsafe extern "C" fn(*mut c_void),
+    terminate_destroy: unsafe extern "C" fn(*mut c_void),
+    render_context_create: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut RenderParam) -> c_int,
+    render_context_set_update_callback: unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
+    render_context_update: unsafe extern "C" fn(*mut c_void) -> u64,
+    render_context_render: unsafe extern "C" fn(*mut c_void, *mut RenderParam) -> c_int,
+    render_context_report_swap: unsafe extern "C" fn(*mut c_void),
+    render_context_free: unsafe extern "C" fn(*mut c_void),
+}
+
+#[repr(C)]
+struct RenderParam {
+    kind: c_int,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct Event {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct EndFile {
+    reason: c_int,
+    error: c_int,
+}
+
+#[repr(C)]
+struct GlInitParams {
+    get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct GlFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+const PARAM_API_TYPE: c_int = 1;
+const PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+const PARAM_OPENGL_FBO: c_int = 3;
+const PARAM_FLIP_Y: c_int = 4;
+const PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const UPDATE_FRAME: u64 = 1;
+const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_END_FILE: c_int = 7;
+const EVENT_FILE_LOADED: c_int = 8;
+const END_FILE_ERROR: c_int = 4;
+const GL_RGBA8: c_int = 0x8058;
+// How many buffers a video's drawn into in turn (one shown, one maybe still read, one drawn).
+const BUFFERS: usize = 3;
+
+unsafe extern "C" fn gl_proc(_: *mut c_void, name: *const c_char) -> *mut c_void {
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    crate::gl::proc_address(&name) as *mut c_void
+}
+
+fn lib() -> Option<&'static Lib> {
+    static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+    LIB.get_or_init(|| unsafe {
+        let h = libc::dlopen(c"libmpv.so.2".as_ptr(), libc::RTLD_NOW);
+        if h.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = libc::dlsym(h, concat!($name, "\0").as_ptr() as *const c_char);
+                if p.is_null() {
+                    return None;
+                }
+                std::mem::transmute::<*mut c_void, _>(p)
+            }};
+        }
+        Some(Lib {
+            create: sym!("mpv_create"),
+            set_option_string: sym!("mpv_set_option_string"),
+            initialize: sym!("mpv_initialize"),
+            command: sym!("mpv_command"),
+            set_property_string: sym!("mpv_set_property_string"),
+            get_property_string: sym!("mpv_get_property_string"),
+            free: sym!("mpv_free"),
+            wait_event: sym!("mpv_wait_event"),
+            wakeup: sym!("mpv_wakeup"),
+            terminate_destroy: sym!("mpv_terminate_destroy"),
+            render_context_create: sym!("mpv_render_context_create"),
+            render_context_set_update_callback: sym!("mpv_render_context_set_update_callback"),
+            render_context_update: sym!("mpv_render_context_update"),
+            render_context_render: sym!("mpv_render_context_render"),
+            render_context_report_swap: sym!("mpv_render_context_report_swap"),
+            render_context_free: sym!("mpv_render_context_free"),
+        })
+    })
+    .as_ref()
+}
+
+/// libmpv's there (web views' pages are told to give their video to mpv only then).
+pub fn available() -> bool {
+    lib().is_some()
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+fn get(l: &Lib, mpv: *mut c_void, name: &str) -> Option<String> {
+    unsafe {
+        let p = (l.get_property_string)(mpv, cstr(name).as_ptr());
+        if p.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+        (l.free)(p as *mut c_void);
+        Some(s)
+    }
+}
+
+// What a video's mpv threads (its update callback, its state thread) and salir's share.
+#[derive(Default)]
+struct Inner {
+    quit: bool,
+    frame: bool,     // mpv has a new frame to render (its update callback)
+    version: u64,    // the state's, each time it's read again
+    state: String,   // mpv's state, as the page has it (JSON)
+    stats: String,   // its numbers, for the page's stats overlay (JSON)
+    rendered: u64,   // frames drawn
+    shown: VecDeque<Instant>, // when the last second's were drawn
+    // Stutters: a new frame later than the video's cadence allows (how long ago, how long).
+    stutters: VecDeque<(Instant, f64)>,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+}
+
+// mpv's handle, given to the state thread.
+struct Handle(*mut c_void);
+unsafe impl Send for Handle {}
+
+unsafe extern "C" fn on_update(shared: *mut c_void) {
+    let shared = unsafe { &*(shared as *const Shared) };
+    shared.inner.lock().unwrap().frame = true;
+    crate::app::schedule_pump(0); // (salir's loop woken: read_pages draws the window again)
+}
+
+/// Where a video goes in its web view, in CSS pixels: the picture (`video`: x, y, w, h, the
+/// element's object-fit applied) and what it's cut to (`clip`: the element's box; where the page's
+/// key colour is made clear).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub video: [f32; 4],
+    pub clip: [f32; 4],
+}
+
+/// A video, a web view's page's (its frame's, the page's number for it).
+pub struct Video {
+    pub frame: String,
+    pub id: i32,
+    mpv: *mut c_void,
+    url: CString,
+    render: *mut c_void, // (made in draw(), salir's GL context current: then the address loaded)
+    gl: Option<Rc<Gl>>,
+    shared: Arc<Shared>,
+    state_thread: Option<std::thread::JoinHandle<()>>,
+    pub place: Option<Place>,
+    buffers: Vec<(Buffer, Layer)>,
+    next: usize,
+    shown: Option<usize>,
+    sent: u64,
+    last_frame: Option<Instant>,
+    fps: f64, // the video's, for its cadence (stutters)
+    error: Option<String>,
+}
+
+impl Video {
+    /// mpv for `url` (http(s) only), its sound playing from here, its picture drawn once there's a
+    /// GL context (draw()).
+    pub fn new(frame: &str, id: i32, url: &str, referrer: &str, agent: &str) -> Option<Video> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return None;
+        }
+        let l = lib()?;
+        unsafe {
+            let mpv = (l.create)();
+            if mpv.is_null() {
+                return None;
+            }
+            let opt = |k: &str, v: &str| (l.set_option_string)(mpv, cstr(k).as_ptr(), cstr(v).as_ptr());
+            // (Nothing of the user's mpv: no config, scripts, yt-dlp; the network's protocols only.)
+            for (k, v) in [
+                ("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("osc", "no"), ("terminal", "no"), ("msg-level", "all=no"),
+                ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("vo", "libmpv"), ("keep-open", "yes"),
+                ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
+                ("hwdec", "auto"), // (decoded on the GPU, kept there for the renderer: NVDEC's, VA-API's)
+                ("demuxer-lavf-o", "protocol_whitelist=[http,https,tls,tcp,crypto,hls,httpproxy]"), ("load-unsafe-playlists", "no"), // (an HLS playlist's segments: by these protocols only)
+            ] {
+                opt(k, v);
+            }
+            if !agent.is_empty() {
+                opt("user-agent", agent);
+            }
+            if !referrer.is_empty() {
+                opt("referrer", referrer);
+            }
+            // SALIR_MPV_LOG=path: mpv's log there (verbose). SALIR_MPV_AO=null: no sound (tests).
+            // SALIR_MPV_HWDEC: another way to decode. SALIR_MPV_SYNC=display: frames timed by the
+            // screen's refreshes (mpv's display sync), not by the sound.
+            if let Ok(path) = std::env::var("SALIR_MPV_LOG") {
+                opt("log-file", &path);
+                opt("msg-level", "all=v");
+            }
+            if let Ok(ao) = std::env::var("SALIR_MPV_AO") {
+                opt("ao", &ao);
+            }
+            if let Ok(h) = std::env::var("SALIR_MPV_HWDEC") {
+                opt("hwdec", &h);
+            }
+            if std::env::var("SALIR_MPV_SYNC").as_deref() == Ok("display") {
+                opt("video-sync", "display-resample");
+            }
+            if (l.initialize)(mpv) < 0 {
+                (l.terminate_destroy)(mpv);
+                return None;
+            }
+            let shared = Arc::new(Shared { inner: Mutex::new(Inner::default()) });
+            let state_thread = {
+                let (h, shared) = (Handle(mpv), shared.clone());
+                std::thread::Builder::new().name("salir-mpv-state".into()).spawn(move || state_thread(h, shared)).ok()
+            };
+            trace!("mpv video {id}: {url}");
+            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, error: None })
+        }
+    }
+
+    /// A command the page's player needs (seek, frame steps, stop, another http(s) address), nothing else.
+    pub fn command(&self, args: &[String]) {
+        let Some(l) = lib() else { return };
+        let allowed = match args.first().map(String::as_str) {
+            Some("seek") | Some("frame-step") | Some("frame-back-step") | Some("stop") => true,
+            Some("loadfile") => args.get(1).is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")),
+            _ => false,
+        };
+        if !allowed {
+            return;
+        }
+        let c: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+        let ptrs: Vec<*const c_char> = c.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
+        unsafe { (l.command)(self.mpv, ptrs.as_ptr()) };
+    }
+
+    /// A property the page's player sets (pause, volume, mute, speed, loop), nothing else.
+    pub fn set(&self, name: &str, value: &str) {
+        let Some(l) = lib() else { return };
+        if ["pause", "volume", "mute", "speed", "loop-file"].contains(&name) {
+            unsafe { (l.set_property_string)(self.mpv, cstr(name).as_ptr(), cstr(value).as_ptr()) };
+        }
+    }
+
+    /// Its new state, if there's one the page hasn't been told: (state, stats).
+    pub fn news(&mut self) -> Option<(String, String)> {
+        let i = self.shared.inner.lock().unwrap();
+        if i.version == self.sent || i.state.is_empty() {
+            return None;
+        }
+        self.sent = i.version;
+        let mut stats: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&i.stats).unwrap_or_default();
+        let now = Instant::now();
+        stats.insert("rendered".into(), i.rendered.into());
+        stats.insert("shown_fps".into(), i.shown.iter().filter(|t| now - **t < Duration::from_secs(1)).count().into());
+        let stutters: Vec<serde_json::Value> = i.stutters.iter().map(|(at, gap)| serde_json::json!([(now - *at).as_secs_f64(), gap])).collect();
+        stats.insert("stutters".into(), stutters.into());
+        stats.insert("renderer".into(), "salir (OpenGL)".into());
+        if let Some(e) = &self.error {
+            stats.insert("error".into(), e.clone().into());
+        }
+        Some((i.state.clone(), serde_json::Value::Object(stats).to_string()))
+    }
+
+    /// mpv has a frame to draw (the window's to be drawn again).
+    pub fn wants_frame(&self) -> bool {
+        self.render.is_null() && self.error.is_none() || self.shared.inner.lock().unwrap().frame
+    }
+
+    /// Drawn: its render context made (`gl` current), its new frame rendered at its place's size
+    /// (`view`: its web view's, window pixels; `scale`: pixels to a CSS pixel), and its layer put
+    /// where it goes, cut to its element and its web view. Its keys (where its page's key colour
+    /// goes clear), in the page's texture's coordinates (0–1), to `keys`.
+    pub fn draw(&mut self, gl: &Rc<Gl>, gpu: &Gpu, view: Option<[f32; 4]>, page: (u32, u32), scale: f32, window: (u32, u32), keys: &mut Vec<[f32; 4]>) {
+        let Some(l) = lib() else { return };
+        if self.render.is_null() {
+            if self.error.is_some() {
+                return;
+            }
+            gl.make_current();
+            let mut init = GlInitParams { get_proc_address: gl_proc, ctx: std::ptr::null_mut() };
+            let api = c"opengl";
+            let mut params = [RenderParam { kind: PARAM_API_TYPE, data: api.as_ptr() as *mut c_void }, RenderParam { kind: PARAM_OPENGL_INIT_PARAMS, data: &mut init as *mut GlInitParams as *mut c_void }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
+            let mut render = std::ptr::null_mut();
+            if unsafe { (l.render_context_create)(&mut render, self.mpv, params.as_mut_ptr()) } < 0 {
+                self.error = Some("mpv's OpenGL renderer couldn't start".into());
+                return;
+            }
+            self.render = render;
+            self.gl = Some(gl.clone());
+            unsafe {
+                (l.render_context_set_update_callback)(render, Some(on_update), Arc::as_ptr(&self.shared) as *mut c_void);
+                // (Its address loaded once there's a renderer: before, mpv has no video output.)
+                let args = [c"loadfile".as_ptr(), self.url.as_ptr(), std::ptr::null()];
+                (l.command)(self.mpv, args.as_ptr());
+            }
+            trace!("mpv video {}: drawn by salir (OpenGL)", self.id);
+        }
+        // Where it goes: its picture, cut to its element and its web view (window pixels).
+        let at = self.place.zip(view).and_then(|(p, v)| {
+            let px = |r: [f32; 4]| [v[0] + r[0] * scale, v[1] + r[1] * scale, r[2] * scale, r[3] * scale];
+            let (video, clip) = (px(p.video), px(p.clip));
+            let cut = intersect(intersect(video, clip)?, v)?;
+            Some((video, clip, cut))
+        });
+        let size = match at {
+            Some((video, ..)) => ((video[2].round() as u32).clamp(2, 4096), (video[3].round() as u32).clamp(2, 4096)),
+            None => self.buffers.first().map_or((64, 36), |(b, _)| (b.width, b.height)),
+        };
+        let fresh = std::mem::take(&mut self.shared.inner.lock().unwrap().frame);
+        let flags = if fresh { unsafe { (l.render_context_update)(self.render) } } else { 0 };
+        if self.buffers.first().is_none_or(|(b, _)| (b.width, b.height) != size) {
+            for (mut b, _) in self.buffers.drain(..) {
+                gl.drop_buffer(&mut b);
+            }
+            for _ in 0..BUFFERS {
+                match gl.buffer(&gpu.device, size.0, size.1) {
+                    Ok(b) => {
+                        let layer = gpu.layer(&b.wgpu.as_ref().unwrap().create_view(&Default::default()));
+                        self.buffers.push((b, layer));
+                    }
+                    Err(e) => {
+                        eprintln!("salir: a video's buffer: {e}");
+                        break;
+                    }
+                }
+            }
+            (self.next, self.shown) = (0, None);
+        }
+        if self.buffers.is_empty() {
+            return;
+        }
+        // A new frame (or a new size: the last one again, at that size).
+        if flags & UPDATE_FRAME != 0 || self.shown.is_none() {
+            let i = self.next % self.buffers.len();
+            let b = &self.buffers[i].0;
+            gl.bind(b);
+            let mut fbo = GlFbo { fbo: b.fbo as c_int, w: b.width as c_int, h: b.height as c_int, internal_format: GL_RGBA8 };
+            let (mut flip, mut block): (c_int, c_int) = (0, 0);
+            let mut params = [
+                RenderParam { kind: PARAM_OPENGL_FBO, data: &mut fbo as *mut GlFbo as *mut c_void },
+                RenderParam { kind: PARAM_FLIP_Y, data: &mut flip as *mut c_int as *mut c_void },
+                RenderParam { kind: PARAM_BLOCK_FOR_TARGET_TIME, data: &mut block as *mut c_int as *mut c_void },
+                RenderParam { kind: 0, data: std::ptr::null_mut() },
+            ];
+            unsafe { (l.render_context_render)(self.render, params.as_mut_ptr()) };
+            gl.finish();
+            (self.shown, self.next) = (Some(i), i + 1);
+            if flags & UPDATE_FRAME != 0 {
+                self.count_frame();
+            }
+        }
+        // Its layer: the part of its picture that's in its element and its web view.
+        let shown = self.shown;
+        for (i, (_, layer)) in self.buffers.iter_mut().enumerate() {
+            let put = at.filter(|_| Some(i) == shown).map(|(video, _, cut)| {
+                let uv = [(cut[0] - video[0]) / video[2], (cut[1] - video[1]) / video[3], (cut[0] + cut[2] - video[0]) / video[2], (cut[1] + cut[3] - video[1]) / video[3]];
+                (cut, uv)
+            });
+            match put {
+                // (Not flipped: mpv draws a framebuffer's first row as the picture's top.)
+                Some((cut, uv)) => layer.put_cut(&gpu.queue, Some(cut), uv, window, false),
+                None => layer.put(&gpu.queue, None, window, false),
+            }
+        }
+        if let (Some((_, clip, _)), Some(v)) = (at, view) {
+            let (pw, ph) = (page.0.max(1) as f32, page.1.max(1) as f32);
+            keys.push([(clip[0] - v[0]) / pw, (clip[1] - v[1]) / ph, (clip[0] + clip[2] - v[0]) / pw, (clip[1] + clip[3] - v[1]) / ph]);
+        }
+    }
+
+    /// After the window's frame was shown with it (mpv's timing: the screen's refreshes).
+    pub fn swapped(&self) {
+        if let Some(l) = lib()
+            && !self.render.is_null()
+        {
+            unsafe { (l.render_context_report_swap)(self.render) };
+        }
+    }
+
+    // A frame drawn: counted; a stutter if it came later than the video's cadence allows.
+    fn count_frame(&mut self) {
+        let now = Instant::now();
+        let mut i = self.shared.inner.lock().unwrap();
+        i.rendered += 1;
+        i.shown.push_back(now);
+        while i.shown.front().is_some_and(|t| now - *t > Duration::from_secs(1)) {
+            i.shown.pop_front();
+        }
+        if let Some(last) = self.last_frame {
+            let gap = (now - last).as_secs_f64() * 1000.0;
+            // (A frame's time, and a refresh's slack: 60 fps on 100 Hz, every 10 or 20 ms; 30, seen.)
+            let cadence = if self.fps > 1.0 { 1000.0 / self.fps } else { 0.0 };
+            if cadence > 0.0 && gap > cadence + 12.0 && gap < 2000.0 {
+                i.stutters.push_back((now, gap));
+                if std::env::var_os("SALIR_MPV_DEBUG").is_some() {
+                    eprintln!("salir: mpv video {}: a stutter, {gap:.0} ms", self.id);
+                }
+            }
+        }
+        if std::env::var_os("SALIR_MPV_DEBUG").is_some() && i.rendered % 300 == 0 {
+            eprintln!("salir: mpv video {}: {} frames drawn, {} in the last second, its fps {:.2}, {} stutters in the last minute", self.id, i.rendered, i.shown.len(), self.fps, i.stutters.len());
+        }
+        while i.stutters.front().is_some_and(|(t, _)| now - *t > Duration::from_secs(60)) {
+            i.stutters.pop_front();
+        }
+        if let Some(fps) = serde_json::from_str::<serde_json::Value>(&i.stats).ok().and_then(|s| s["container-fps"].as_str().and_then(|f| f.parse::<f64>().ok())) {
+            let speed = serde_json::from_str::<serde_json::Value>(&i.stats).ok().and_then(|s| s["speed"].as_str().and_then(|f| f.parse::<f64>().ok())).unwrap_or(1.0);
+            self.fps = fps * speed;
+        }
+        let paused = i.state.contains("\"pause\":\"yes\"") || i.state.contains("\"paused-for-cache\":\"yes\"") || i.state.contains("\"seeking\":\"yes\"");
+        self.last_frame = (!paused).then_some(now);
+    }
+
+    /// Its layers, to compose (under its page's).
+    pub fn layers(&self) -> impl Iterator<Item = &Layer> {
+        self.buffers.iter().map(|(_, l)| l)
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        let Some(l) = lib() else { return };
+        self.shared.inner.lock().unwrap().quit = true;
+        unsafe { (l.wakeup)(self.mpv) };
+        if let Some(t) = self.state_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(gl) = &self.gl {
+            gl.make_current();
+            for (mut b, _) in self.buffers.drain(..) {
+                gl.drop_buffer(&mut b);
+            }
+            if !self.render.is_null() {
+                unsafe { (l.render_context_free)(self.render) };
+            }
+        }
+        unsafe { (l.terminate_destroy)(self.mpv) };
+        trace!("mpv video {}: closed", self.id);
+    }
+}
+
+fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let (x0, y0) = (a[0].max(b[0]), a[1].max(b[1]));
+    let (x1, y1) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+// A video's state thread: mpv's events (file loaded, failed), its state every 100 ms and its stats
+// every 500 ms, kept for the page (salir's thread never waits on mpv).
+fn state_thread(mpv: Handle, shared: Arc<Shared>) {
+    let Some(l) = lib() else { return };
+    let mpv = mpv.0;
+    let (mut loaded, mut error, mut stats_at) = (false, None::<String>, Instant::now() - Duration::from_secs(1));
+    loop {
+        if shared.inner.lock().unwrap().quit {
+            return;
+        }
+        unsafe {
+            let mut wait = 0.1;
+            loop {
+                let e = &*(l.wait_event)(mpv, wait);
+                wait = 0.0;
+                match e.event_id {
+                    0 => break,
+                    EVENT_SHUTDOWN => return,
+                    EVENT_FILE_LOADED => loaded = true,
+                    EVENT_END_FILE if !e.data.is_null() => {
+                        let end = &*(e.data as *const EndFile);
+                        if end.reason == END_FILE_ERROR {
+                            error = Some(format!("mpv couldn't play it ({})", end.error));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if shared.inner.lock().unwrap().quit {
+            return;
+        }
+        let mut out = serde_json::Map::new();
+        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle", "seekable", "frame-drop-count", "decoder-frame-drop-count"] {
+            if let Some(v) = get(l, mpv, name) {
+                out.insert(name.to_string(), serde_json::Value::String(v));
+            }
+        }
+        out.insert("loaded".into(), loaded.into());
+        if let Some(e) = &error {
+            out.insert("error".into(), e.clone().into());
+        }
+        let state = serde_json::Value::Object(out).to_string();
+        let stats = (stats_at.elapsed() >= Duration::from_millis(500)).then(|| {
+            stats_at = Instant::now();
+            let mut out = serde_json::Map::new();
+            for name in ["video-codec", "audio-codec-name", "hwdec-current", "video-params/w", "video-params/h", "container-fps", "estimated-vf-fps", "video-bitrate", "audio-bitrate", "frame-drop-count", "decoder-frame-drop-count", "demuxer-cache-duration", "avsync", "video-params/pixelformat", "file-format", "speed", "display-fps", "mistimed-frame-count", "vo-delayed-frame-count"] {
+                if let Some(v) = get(l, mpv, name) {
+                    out.insert(name.to_string(), v.into());
+                }
+            }
+            serde_json::Value::Object(out).to_string()
+        });
+        {
+            let mut i = shared.inner.lock().unwrap();
+            i.state = state;
+            if let Some(s) = stats {
+                i.stats = s;
+            }
+            i.version += 1;
+        }
+        crate::app::schedule_pump(0); // (read_pages tells the page)
+    }
+}
+
+/// A message from a web view's page (its frame `frame`) about its video `id` (MESSAGE).
+pub fn message(shared: &crate::browser::Shared, frame: &str, op: &str, id: i32, a: &str, b: &str, c: &str) {
+    let mut st = shared.state.borrow_mut();
+    let Some(web) = &mut st.web else { return };
+    let found = web.videos.iter().position(|v| v.frame == frame && v.id == id);
+    match (op, found) {
+        ("create", None) => {
+            if let Some(v) = Video::new(frame, id, a, b, c) {
+                web.videos.push(v);
+                st.painted = true; // (drawn: its renderer made there)
+            }
+        }
+        ("command", Some(i)) => web.videos[i].command(&serde_json::from_str::<Vec<String>>(a).unwrap_or_default()),
+        ("set", Some(i)) => web.videos[i].set(a, b),
+        ("place", Some(i)) => {
+            let v: serde_json::Value = serde_json::from_str(a).unwrap_or_default();
+            let rect = |k: &str| -> Option<[f32; 4]> {
+                let r = v.get(k)?.as_array()?;
+                let n: Vec<f32> = r.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                (n.len() == 4 && n.iter().all(|f| f.is_finite())).then(|| [n[0], n[1], n[2], n[3]])
+            };
+            let place = rect("video").zip(rect("clip")).map(|(video, clip)| Place { video, clip });
+            if web.videos[i].place != place {
+                web.videos[i].place = place;
+                st.painted = true;
+            }
+        }
+        ("destroy", Some(i)) => {
+            web.videos.remove(i);
+            st.painted = true;
+        }
+        _ => {}
+    }
+}

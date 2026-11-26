@@ -1,8 +1,9 @@
 // In a web page before its own scripts (mpvvideo.rs): a <video> Chromium can't play (H.264,
-// HLS's, HEVC: "not supported") played by mpv instead, in the same element. mpv's frames come
-// to it as a generated video track; the element is made to answer as if Chromium played it
-// (play, pause, currentTime, duration, volume..., its events), so the site's own player, its
-// controls and CSS work as ever. Its native events (the generated track's) aren't the page's.
+// HLS's, HEVC: "not supported") played by mpv instead, in salir's process, and drawn by salir
+// where the element is (videolayer.rs: under the page, through the element's key colour, the
+// frame it shows here). The element is made to answer as if Chromium played it (play, pause,
+// currentTime, duration, volume..., its events), so the site's own player, its controls and CSS
+// work as ever. Its native events (the generated track's) aren't the page's.
 (() => {
   const mpv = globalThis.__salirMpv;
   delete globalThis.__salirMpv;
@@ -20,7 +21,6 @@
 
   const M = HTMLMediaElement.prototype;
   const native = { play: M.play, pause: M.pause, load: M.load, canPlayType: M.canPlayType };
-  const nativeRVFC = M.requestVideoFrameCallback;
   const nativeSrc = Object.getOwnPropertyDescriptor(M, "src");
   const nativeSrcObject = Object.getOwnPropertyDescriptor(M, "srcObject");
   const nativeMuted = Object.getOwnPropertyDescriptor(M, "muted");
@@ -184,112 +184,78 @@
     p.fire("loadstart");
     if (el.autoplay || el.__salirWantsPlay) p.play();
 
-    // Stutters: a new frame later than the video's cadence on this screen allows (60 fps on 100 Hz:
-    // every 10 or 20 ms; 30, a frame held a refresh too long, is seen), each kept with what was behind:
-    // the page (refreshes it missed), mpv (its frame late, or dropped), the hand-over (frames rendered
-    // and never shown), Chromium's compositor (frames given and not presented).
-    const hk = { last: 0, seq: 0, page: 0, drops: 0, lost: 0, misses: 0, list: [] };
-    p.stutters = hk.list;
-    const stutter = (now, f) => {
-      const playing = !p.paused && !p.seeking && !p.waiting && p.ready >= 4;
-      if (hk.last && playing && p.cf > 1) {
-        const fd = 1000 / (p.cf * (p.rate || 1)), refresh = 1000 / (p.hz || 60), gap = now - hk.last;
-        if (p.v?.last) hk.page = Math.max(hk.page, now - p.v.last); // (this refresh's own gap too)
-        if (gap > fd + refresh * 1.2) {
-          const why = [];
-          if (hk.page > refresh * 1.5) why.push(`the page missed ${Math.round(hk.page / refresh) - 1} refresh${Math.round(hk.page / refresh) > 2 ? "es" : ""}`);
-          if (f.gap > fd * 1.5) why.push(`mpv's frame ${f.gap.toFixed(0)} ms after its last`);
-          if (f.seq - hk.seq > 1) why.push(`${f.seq - hk.seq - 1} rendered, never shown`);
-          const drops = p.drops ?? 0;
-          if (drops > hk.drops) why.push(`mpv dropped ${drops - hk.drops}`);
-          const lost = (p.written ?? 0) - (p.presented ?? p.written ?? 0);
-          if (lost - hk.lost > 1) why.push(`Chromium skipped ${lost - hk.lost - 1}`);
-          hk.lost = lost;
-          const e = { at: Date.now(), gap, why: why.join(", ") || "nothing behind that's measured" };
-          hk.list.push(e);
-          if (hk.list.length > 50) hk.list.shift();
-          if (p.debug) console.log(`STUTTER ${gap.toFixed(0)} ms: ${e.why} (frame ${f.gap.toFixed(0)} ms after the last, ${f.age.toFixed(0)} ms waiting; page gap ${hk.page.toFixed(0)} ms, asked ${hk.misses} times for none; t=${p.time.toFixed(1)})`);
-        }
-      }
-      hk.last = now, hk.seq = f.seq, hk.page = 0, hk.misses = 0, hk.drops = p.drops ?? 0;
-    };
-    // (Frames Chromium presented: its own count, the element's video frame callbacks.)
-    const presented = (t, md) => {
-      if (p.gone) return;
-      p.presented = md.presentedFrames;
-      nativeRVFC?.call(el, presented);
-    };
-    nativeRVFC?.call(el, presented);
-
-    // Each screen refresh: the frame mpv rendered for the one before given to the element (a
-    // refresh's pipeline, the same every time: no frame twice at one refresh, none missed), and mpv
-    // told the screen refreshed (its display sync: the frame for this one rendered). True: a frame.
-    const deliver = () => {
-      if (p.gone) return false;
-      const t0 = performance.now();
-      const f = mpv.frame(id, p.maxW ?? 1920, p.maxH ?? 1080);
-      if (!f) return false;
-      p.fw = f.w;
-      p.fh = f.h;
-      p.written = (p.written ?? 0) + 1;
-      stutter(t0, f);
+    // The element's picture: one frame of the key colour (magenta), the video's shape (so the
+    // element fits it as it would the video: object-fit), small; salir draws mpv's picture where
+    // the page shows that colour (videolayer.rs), the site's controls over it as they are. Given
+    // again now and then (and as the video's size changes): the element keeps showing it.
+    const keyFrame = () => {
+      const s = Math.min(1, 256 / Math.max(p.w || 16, p.h || 9));
+      const w = Math.max(2, Math.round((p.w || 16) * s)), h = Math.max(2, Math.round((p.h || 9) * s));
+      const data = new Uint8Array(w * h * 4);
+      for (let i = 0; i < data.length; i += 4) (data[i] = 255), (data[i + 1] = 0), (data[i + 2] = 255), (data[i + 3] = 255);
       try {
-        writer.write(new VideoFrame(f.data, { format: "RGBX", codedWidth: f.w, codedHeight: f.h, timestamp: Math.round(t0 * 1000), transfer: [f.data] })).catch(() => {});
+        writer.write(new VideoFrame(data, { format: "RGBX", codedWidth: w, codedHeight: h, timestamp: Math.round(performance.now() * 1000) })).catch(() => {});
       } catch { /* closed */ }
-      const now = performance.now(), m = (p.m ??= { n: 0, cost: 0, maxCost: 0, last: 0, maxGap: 0, since: now });
-      m.n++, (m.cost += now - t0), (m.maxCost = Math.max(m.maxCost, now - t0));
-      if (m.last) (m.maxGap = Math.max(m.maxGap, now - m.last)), now - m.last > 25 && (m.late = (m.late ?? 0) + 1);
-      m.last = now;
-      return true;
+      p.keyAt = performance.now();
+      p.keySize = `${p.w}x${p.h}`;
     };
-    // The screen's refreshes: how often (mpv told, for its display sync; the sound delayed the
-    // pipeline's 1.5 refreshes), and those that repeated a frame (the stats overlay's). The screen's
-    // rate from the usual time between them (their median), not their average: a page busy
-    // (Twitch's, loading) misses refreshes, and mpv told a slower screen drops frames to fit it.
-    const vsync = (now, fresh) => {
-      const v = (p.v ??= { ticks: 0, repeats: 0, since: now, last: 0, intervals: 0, gaps: [] });
-      if (v.last) v.intervals += now - v.last, v.ticks++, v.gaps.push(now - v.last), (hk.page = Math.max(hk.page, now - v.last));
-      v.last = now;
-      if (!fresh && !p.paused && !p.seeking && p.ready >= 4) v.repeats++;
-      if (!fresh) hk.misses++;
-      if (now - v.since >= 1000 && v.ticks) {
-        const gaps = v.gaps.sort((a, b) => a - b), page = 1000 / (v.intervals / v.ticks);
-        const hz = 1000 / gaps[gaps.length >> 1];
-        // (The sound delayed as much as the picture: the page's 1.5 refreshes; and a video frame more
-        // where it's rendered on the GPU, read back a frame late.)
-        const st = JSON.parse(mpv.stats(id) || "{}");
-        p.cf = Number(st["container-fps"]) || Number(st["estimated-vf-fps"]) || 0;
-        const delay = 1.5 / hz + (st.gpu && Number(st["container-fps"]) > 1 ? 1 / Number(st["container-fps"]) : 0);
-        if (!p.hz || Math.abs(hz - p.hz) > 0.5 || Math.abs(delay - (p.delay ?? 0)) > 0.002) {
-          p.hz = hz;
-          p.delay = delay;
-          mpv.set(id, "display-fps-override", hz.toFixed(3));
-          mpv.set(id, "audio-delay", delay.toFixed(4));
+    // Where the picture is, to salir: the element's box (CSS pixels, in the page's viewport: a
+    // frame's offset in its parents' added, where they're the page's own) and the video in it, as
+    // its object-fit and object-position have it; told as it changes. Nothing: not shown.
+    let style = null, styleAt = 0, told = "";
+    const place = () => {
+      let where = null;
+      if (el.isConnected && !document.hidden && p.w > 0 && p.h > 0) {
+        const now = performance.now();
+        if (!style || now - styleAt > 500) (style = getComputedStyle(el)), (styleAt = now);
+        const r = el.getBoundingClientRect(), px = (k) => parseFloat(style[k]) || 0;
+        const box = [r.left + px("borderLeftWidth") + px("paddingLeft"), r.top + px("borderTopWidth") + px("paddingTop"), 0, 0];
+        box[2] = r.width - (box[0] - r.left) - px("borderRightWidth") - px("paddingRight");
+        box[3] = r.height - (box[1] - r.top) - px("borderBottomWidth") - px("paddingBottom");
+        if (box[2] > 1 && box[3] > 1 && style.visibility !== "hidden" && style.display !== "none" && Number(style.opacity) > 0) {
+          const fit = style.objectFit || "contain", sx = box[2] / p.w, sy = box[3] / p.h;
+          const k = fit === "fill" ? null : fit === "cover" ? Math.max(sx, sy) : fit === "none" ? 1 : fit === "scale-down" ? Math.min(1, sx, sy) : Math.min(sx, sy);
+          const [vw, vh] = k === null ? [box[2], box[3]] : [p.w * k, p.h * k];
+          const at = (v, free) => (/%$/.test(v) ? (parseFloat(v) / 100) * free : /px$/.test(v) ? parseFloat(v) : v === "left" || v === "top" ? 0 : v === "right" || v === "bottom" ? free : free / 2);
+          const [ox = "50%", oy = "50%"] = (style.objectPosition || "50% 50%").split(/\s+/);
+          const video = [box[0] + at(ox, box[2] - vw), box[1] + at(oy, box[3] - vh), vw, vh];
+          // (In a frame: its place in each parent that's the page's own; another site's, not known.)
+          let off = [0, 0], w = window, known = true;
+          while (w !== w.parent) {
+            let fe = null;
+            try {
+              fe = w.frameElement;
+            } catch { /* another site's */ }
+            if (!fe) {
+              known = false;
+              break;
+            }
+            const fr = fe.getBoundingClientRect();
+            off = [off[0] + fr.left + fe.clientLeft, off[1] + fr.top + fe.clientTop];
+            w = w.parent;
+          }
+          const move = (a) => [a[0] + off[0], a[1] + off[1], a[2], a[3]].map((n) => Math.round(n * 100) / 100);
+          if (known) where = { video: move(video), clip: move(box) };
         }
-        const m = p.m;
-        p.fps = { fps: m ? m.n / ((now - m.since) / 1000) : 0, cost: m ? m.cost / Math.max(1, m.n) : 0, maxCost: m?.maxCost ?? 0, maxGap: m?.maxGap ?? 0, hz, page, repeats: v.repeats };
-        p.m = null;
-        p.v = { ticks: 0, repeats: 0, since: now, last: now, intervals: 0, gaps: [] };
       }
-      mpv.vsync(id);
+      const json = where ? JSON.stringify(where) : "";
+      if (json !== told) (told = json), mpv.place(id, json);
     };
-    // Its state followed, and its size on screen (frames rendered no bigger).
+    // Each refresh: its place, its state (every 100 ms), its key frame (as the size changes, or a
+    // second's gone).
     const tick = () => {
       if (p.gone) return;
       if (!el.isConnected) {
         if ((p.detached ??= Date.now()) && Date.now() - p.detached > 5000) return release(p);
       } else p.detached = null;
-      const r = el.getBoundingClientRect();
-      const dpr = devicePixelRatio || 1;
-      p.maxW = Math.round(Math.max(r.width, 160) * dpr);
-      p.maxH = Math.round(Math.max(r.height, 90) * dpr);
-      vsync(performance.now(), deliver());
       if (performance.now() - p.lastState > 100) update(p);
-    requestAnimationFrame(tick);
+      if (p.keySize !== `${p.w}x${p.h}` || performance.now() - (p.keyAt ?? 0) > 1000) keyFrame();
+      place();
+      requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
     // (A hidden tab gets no animation frames: its state still followed, slower.)
-    p.timer = setInterval(() => document.hidden && !p.gone && update(p), 1000);
+    p.timer = setInterval(() => document.hidden && !p.gone && (update(p), place()), 1000);
   }
 
   // mpv's state, to the element: its properties, and the events a change makes.
@@ -297,8 +263,6 @@
     p.lastState = performance.now();
     const s = JSON.parse(mpv.state(p.id) || "null");
     if (!s) return;
-    p.drops = (num(s["frame-drop-count"]) || 0) + (num(s["decoder-frame-drop-count"]) || 0);
-    p.debug = !!s.debug;
     if (s.error && !p.error) {
       p.error = { code: 4, message: s.error, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 };
       return p.fire("error");
@@ -405,19 +369,16 @@
         const st = JSON.parse(mpv.stats(p.id) || "{}");
         const n = (k) => Number(st[k]);
         const kb = (bits) => (Number.isFinite(bits) && bits > 0 ? `${Math.round(bits / 1000)} kbit/s` : "–");
-        t += row("Player", `<b>mpv</b> (${st.gpu ? "OpenGL" : "CPU"} renderer)`);
+        t += row("Player", `<b>mpv</b>, drawn by ${st.renderer ?? "salir"}`);
         t += row("Video", `${st["video-codec"] ?? "?"}  ${st["video-params/w"] ?? "?"}×${st["video-params/h"] ?? "?"}  ${st["video-params/pixelformat"] ?? ""}`);
-        t += row("Shown", `${v.clientWidth}×${v.clientHeight} on the page, rendered at ${p.fw ?? "–"}×${p.fh ?? "–"}`);
+        t += row("Shown", `${v.clientWidth}×${v.clientHeight} on the page`);
         t += row("Decoder", st["hwdec-current"] && st["hwdec-current"] !== "no" ? `hardware (${st["hwdec-current"]})` : "software");
-        t += row("FPS", `${p.fps ? p.fps.fps.toFixed(1) : "–"} shown, ${Number.isFinite(n("estimated-vf-fps")) ? n("estimated-vf-fps").toFixed(1) : "–"} decoded, ${st["container-fps"] ? Number(st["container-fps"]).toFixed(2) : "–"} the video's`);
-        t += row("Dropped", `${st["frame-drop-count"] ?? 0} by mpv, ${st["decoder-frame-drop-count"] ?? 0} by the decoder, ${st.skipped ?? 0} not shown in time`);
-        const cf = Number(st["container-fps"]) || 0;
-        const expected = p.fps && cf ? Math.max(0, Math.round(p.fps.page - cf * (Number(st.speed) || 1))) : 0;
-        t += row("Smooth", p.fps ? `${p.fps.repeats} refreshes repeated a frame in the last second (${expected} expected: ${cf ? cf.toFixed(2) : "?"} fps on ${p.fps.hz.toFixed(1)} Hz), ${st.skipped ?? 0} frames never shown` : "–");
-        const recent = (p.stutters ?? []).filter((e) => Date.now() - e.at < 60000);
+        t += row("FPS", `${st.shown_fps ?? "–"} shown, ${Number.isFinite(n("estimated-vf-fps")) ? n("estimated-vf-fps").toFixed(1) : "–"} decoded, ${st["container-fps"] ? Number(st["container-fps"]).toFixed(2) : "–"} the video's`);
+        t += row("Dropped", `${st["frame-drop-count"] ?? 0} by mpv, ${st["decoder-frame-drop-count"] ?? 0} by the decoder, ${st["mistimed-frame-count"] ?? 0} mistimed`);
+        // (salir's: a new frame later than the video's cadence allows: [seconds ago, ms].)
+        const recent = (st.stutters ?? []).filter((e) => e[0] < 60);
         t += row("Stutters", `${recent.length} in the last minute${recent.length ? ", the latest:" : ""}`);
-        for (const e of recent.slice(-4).reverse()) t += row("", `  ${((Date.now() - e.at) / 1000).toFixed(0).padStart(3)} s ago  ${e.gap.toFixed(0).padStart(3)} ms  ${e.why}`);
-        t += row("Page", `${p.fps ? p.fps.cost.toFixed(1) : "–"} ms a frame (max ${p.fps ? p.fps.maxCost.toFixed(1) : "–"}), the render thread's gaps up to ${Number(st.render_gap_ms || 0).toFixed(0)} ms`);
+        for (const [ago, gap] of recent.slice(-4).reverse()) t += row("", `  ${ago.toFixed(0).padStart(3)} s ago  ${gap.toFixed(0).padStart(3)} ms`);
         t += row("Bitrate", `video ${kb(n("video-bitrate"))}, audio ${st["audio-codec-name"] ?? "?"} ${kb(n("audio-bitrate"))}`);
         t += row("Buffer", `${Number.isFinite(n("demuxer-cache-duration")) ? n("demuxer-cache-duration").toFixed(1) : "–"} s ahead, A/V ${Number.isFinite(n("avsync")) ? (n("avsync") * 1000).toFixed(0) : "–"} ms`);
         t += row("Source", `${st["file-format"] ?? "?"}  ${new URL(p.url).host}`);

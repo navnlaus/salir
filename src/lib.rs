@@ -30,6 +30,8 @@ mod web;
 mod dmabuf;
 #[cfg(target_os = "linux")]
 mod gl;
+#[cfg(target_os = "linux")]
+mod videolayer;
 
 pub use embed::{Embed, Frame, GlEmbed, GlFrame, Input, Link, ProcAddress};
 pub use serde_json::Value;

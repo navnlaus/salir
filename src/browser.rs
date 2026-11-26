@@ -189,6 +189,12 @@ wrap_render_process_handler! {
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
             let name = CefString::from(&message.name()).to_string();
+            if name == crate::mpvvideo::STATE {
+                if let Some(a) = message.argument_list() {
+                    crate::mpvvideo::received(a.int(0), &CefString::from(&a.string(1)).to_string(), &CefString::from(&a.string(2)).to_string());
+                }
+                return 1;
+            }
             if name == crate::mpvvideo::STATS {
                 if let Some(context) = frame.v8_context() {
                     let (mut retval, mut exception) = (None, None);
@@ -571,9 +577,20 @@ wrap_life_span_handler! {
 wrap_request_handler! {
     struct Requests {
         web: bool,
+        shared: Option<Shared>,
     }
 
     impl RequestHandler {
+        // A web view's page's process gone (crashed, killed): its videos (videolayer.rs) with it.
+        fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus, _error_code: ::std::os::raw::c_int, _error_string: Option<&CefString>) {
+            #[cfg(target_os = "linux")]
+            if let Some(shared) = &self.shared
+                && let Some(web) = &mut shared.state.borrow_mut().web
+            {
+                web.videos.clear();
+            }
+        }
+
         fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _request: Option<&mut Request>, _is_navigation: ::std::os::raw::c_int, _is_download: ::std::os::raw::c_int, _request_initiator: Option<&CefString>, _disable_default_handling: Option<&mut ::std::os::raw::c_int>) -> Option<ResourceRequestHandler> {
             if self.web { crate::web::request_handler() } else { None }
         }
@@ -715,6 +732,14 @@ wrap_client! {
 
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
+            #[cfg(target_os = "linux")]
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::videolayer::MESSAGE {
+                let frame_id = frame.as_ref().map(|f| CefString::from(&f.identifier()).to_string()).unwrap_or_default();
+                let Some(args) = message.argument_list() else { return 1 };
+                let s = |i: usize| CefString::from(&args.string(i)).to_string();
+                crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4));
+                return 1;
+            }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::mpvvideo::NOTE {
                 let url = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
                 if let Some(web) = &mut self.shared.state.borrow_mut().web {
@@ -782,7 +807,7 @@ pub struct WebHandlers {
 
 fn web_client(shared: &Shared) -> Client {
     let web = WebHandlers { load: crate::web::Loads::new(shared.clone()), find: crate::web::Finds::new(shared.clone()), jsdialog: crate::web::JsDialogs::new(shared.clone()), download: crate::web::Downloads::new(shared.clone()) };
-    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true), Dialogs::new(shared.clone()), None, Some(web))
+    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true, Some(shared.clone())), Dialogs::new(shared.clone()), None, Some(web))
 }
 
 /// A direct page's window: CEF's own, Chromium drawing into it and showing it (no
@@ -813,7 +838,7 @@ impl Page {
         };
         let renderer = direct.is_none().then(|| Renderer::new(shared.clone()));
         let files_origin = files.then(|| origin(url).to_string());
-        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false), Dialogs::new(shared.clone()), files_origin, None);
+        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false, None), Dialogs::new(shared.clone()), files_origin, None);
         if let Some(direct) = direct {
             let view = browser_view_create(Some(&mut client), Some(&url.into()), Some(&settings), None, None, Some(&mut PlainView::new()))?;
             window_create_top_level(Some(&mut DirectDelegate::new(view.clone(), shared.clone(), direct.title, direct.width, direct.height, direct.app_id)))?;

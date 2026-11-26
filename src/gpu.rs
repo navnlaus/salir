@@ -6,8 +6,13 @@
 use std::sync::Arc;
 use winit::window::Window;
 
+// A layer: its texture (the part `uv` of it: left, top, right, bottom, 0–1) at `rect`; where it's
+// keyed (`keys`, in its texture's coordinates: a web page's videos, videolayer.rs), its pixels of
+// the key colour, magenta, drawn clear (the video under it shows), and its grey ones over that
+// colour (an overlay's shadow, white icons, text: c·a + magenta·(1−a)) as that grey, see-through
+// as much, the video under it showing as it would; another colour's, as it is.
 const SHADER: &str = r#"
-struct Place { rect: vec4f, flip: f32 }; // rect: left, top, right, bottom, in clip space
+struct Place { rect: vec4f, uv: vec4f, flip: f32, nkeys: f32, pad: vec2f, keys: array<vec4f, 4> };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> place: Place;
@@ -16,10 +21,27 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   let c = vec2f(f32(v & 1u), f32(v >> 1u)); // (a strip of 4)
   var out: Out;
   out.pos = vec4f(mix(place.rect.x, place.rect.z, c.x), mix(place.rect.y, place.rect.w, c.y), 0.0, 1.0);
-  out.uv = vec2f(c.x, select(c.y, 1.0 - c.y, place.flip > 0.5));
+  let t = vec2f(mix(place.uv.x, place.uv.z, c.x), mix(place.uv.y, place.uv.w, c.y));
+  out.uv = vec2f(t.x, select(t.y, 1.0 - t.y, place.flip > 0.5));
   return out;
 }
-@fragment fn fs(in: Out) -> @location(0) vec4f { return textureSample(tex, samp, in.uv); }
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+  let c = textureSample(tex, samp, in.uv);
+  for (var i = 0; i < i32(place.nkeys); i++) {
+    let k = place.keys[i];
+    if (in.uv.x >= k.x && in.uv.x <= k.z && in.uv.y >= k.y && in.uv.y <= k.w) {
+      // Grey over magenta: r = b = g + (1 − a). (Premultiplied: its colour g, its alpha a.)
+      let d = c.r - c.g;
+      if (c.a > 0.98 && abs(c.r - c.b) < 0.04 && d > -0.02) {
+        let a = clamp(1.0 - d, 0.0, 1.0);
+        let g = min(c.g, a);
+        return vec4f(g, g, g, a);
+      }
+      return c;
+    }
+  }
+  return c;
+}
 "#;
 
 /// The format of the textures pages are copied into (CEF's: BGRA, premultiplied).
@@ -64,7 +86,7 @@ impl Gpu {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layer"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
@@ -80,7 +102,7 @@ impl Gpu {
 
     /// A texture to draw a layer from, with its place.
     pub fn layer(&self, view: &wgpu::TextureView) -> Layer {
-        let place = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("place"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let place = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("place"), size: PLACE_SIZE, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("layer"),
             layout: &self.layout,
@@ -90,7 +112,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 2, resource: place.as_entire_binding() },
             ],
         });
-        Layer { bind, place, at: None }
+        Layer { bind, place, at: None, uv: FULL, flip: false, keys: vec![] }
     }
 
     /// A texture of the page's (or an embed's): drawn into, and from.
@@ -208,32 +230,62 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu:
     })
 }
 
+// A layer's place's size (Place in SHADER: rect, uv, flip, nkeys, pad, 4 keys).
+const PLACE_SIZE: u64 = 112;
+const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const MAX_KEYS: usize = 4;
+
 /// A texture to draw, and where.
 pub struct Layer {
     bind: wgpu::BindGroup,
     place: wgpu::Buffer,
     at: Option<[f32; 4]>,
+    uv: [f32; 4],
+    flip: bool,
+    keys: Vec<[f32; 4]>,
 }
 
 impl Layer {
     // Where it goes, in clip space (left, top, right, bottom); `flip`: it's upside down (GL's).
     fn place(&self, queue: &wgpu::Queue, rect: [f32; 4], flip: bool) {
-        let data = [rect[0], rect[1], rect[2], rect[3], if flip { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        let mut data = vec![rect[0], rect[1], rect[2], rect[3], self.uv[0], self.uv[1], self.uv[2], self.uv[3], if flip { 1.0 } else { 0.0 }, self.keys.len() as f32, 0.0, 0.0];
+        for i in 0..MAX_KEYS {
+            data.extend(self.keys.get(i).copied().unwrap_or_default());
+        }
         queue.write_buffer(&self.place, 0, &data.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>());
     }
 
     /// At (x, y), `w`×`h` pixels, in a window `width`×`height` pixels; None: not drawn.
     pub fn put(&mut self, queue: &wgpu::Queue, at: Option<[f32; 4]>, window: (u32, u32), flip: bool) {
+        self.put_cut(queue, at, FULL, window, flip);
+    }
+
+    /// As put(), the part `uv` of its texture (left, top, right, bottom, 0–1) drawn there.
+    pub fn put_cut(&mut self, queue: &wgpu::Queue, at: Option<[f32; 4]>, uv: [f32; 4], window: (u32, u32), flip: bool) {
         let rect = at.map(|[x, y, w, h]| {
             let (ww, wh) = (window.0.max(1) as f32, window.1.max(1) as f32);
             [x / ww * 2.0 - 1.0, 1.0 - y / wh * 2.0, (x + w) / ww * 2.0 - 1.0, 1.0 - (y + h) / wh * 2.0]
         });
         if let Some(rect) = rect
-            && self.at != Some(rect)
+            && (self.at != Some(rect) || self.uv != uv || self.flip != flip)
         {
+            self.uv = uv;
+            self.flip = flip;
             self.place(queue, rect, flip);
         }
         self.at = rect;
+    }
+
+    /// Where its key colour's drawn clear (its texture's coordinates: left, top, right, bottom,
+    /// 0–1; 4 at most): a web page's, where its videos are.
+    pub fn set_keys(&mut self, queue: &wgpu::Queue, keys: &[[f32; 4]]) {
+        let keys: Vec<[f32; 4]> = keys.iter().take(MAX_KEYS).copied().collect();
+        if keys != self.keys {
+            self.keys = keys;
+            if let Some(rect) = self.at {
+                self.place(queue, rect, self.flip);
+            }
+        }
     }
 }
 

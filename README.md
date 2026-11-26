@@ -128,22 +128,23 @@ navigator's, alike; a view is made blank, given it, then its address). Web views
 only; their cookies are written to disk as pages load (and every 30 s); copy, cut and paste
 are the app's (`{copy}` → `{copied: text}`, `{paste: text}`), Chromium's clipboard not
 reaching the desktop's. salir closes as its windows' close buttons would on SIGTERM. `video: "mpv"`: video Chromium can't play here (H.264, HLS's, HEVC: CEF's
-builds have no such codecs) played by libmpv in the page's process, into the page's own
-`<video>` ([src/mpvvideo.rs](src/mpvvideo.rs), [src/video.js](src/video.js)): its frames
-through a generated video track, mpv playing the sound, the element answering as Chromium's
-would (play, pause, currentTime, its events), so the site's player, controls and CSS work
-as ever; any `<video>`, whenever it comes. Decoded on the GPU (NVDEC, VA-API, Vulkan: mpv's
-choice), each frame converted and scaled to the element's size on the GPU (OpenGL), on a thread
-of its own, as mpv's clock (the sound's) has it due, the page showing the newest at each screen
-refresh; mpv told the screen's rate (the page's usual time between refreshes: not slowed by a busy
-page's missed ones). mpv's state read on a thread of its own too (the page's never waits on mpv).
-A live stream's as browsers have it: its duration Infinity (Twitch's player paused one that
-had an end). Frames queued (3 at most) for the page, one taken each refresh: two rendered within one refresh both
-shown, not the first lost. The stats overlay lists the last minute's stutters (a new frame later
-than the video's cadence on the screen allows), each with what was behind: the page (refreshes
-it missed: its scripts busy), mpv (a frame late or dropped), frames never shown, Chromium's
-compositor (`SALIR_MPV_DEBUG=1`: each told the page's console too). `SALIR_MPV_GPU=0`: mpv's software renderer; `SALIR_MPV_SYNC=display`: paced by the
-page's refreshes instead (mpv's display sync), to compare. Off-screen pages (composited windows', web views') run at their screen's
+builds have no such codecs) played by libmpv in salir's own process and drawn by salir where
+the page's `<video>` is ([src/videolayer.rs](src/videolayer.rs); the page's side,
+[src/mpvvideo.rs](src/mpvvideo.rs), [src/video.js](src/video.js)): the element shows one frame
+of a key colour (magenta) and says where it is, salir draws mpv's picture under the page there,
+and the page's pixels of that colour drawn clear: the site's controls over the video still over
+it, its grey see-through ones (a control bar's shadow, white icons, text) blended with it. The
+element answers as Chromium's would (play, pause, currentTime, its events: mpv's state, told
+every 100 ms), so the site's player, controls and CSS work as ever; any `<video>`, whenever it
+comes. Decoded on the GPU (NVDEC, VA-API: mpv's choice), rendered by mpv's OpenGL renderer in
+salir's GL context into buffers wgpu draws from (no copy), at the window's next refresh after
+each frame's due: the page's thread isn't in the way (a busy page, Twitch's scripts holding it
+30 to 300 ms at a time, held each frame given to it). A live stream's as browsers have it: its
+duration Infinity (Twitch's player paused one that had an end). The stats overlay lists the last
+minute's stutters (a new frame drawn later than the video's cadence allows); `SALIR_MPV_DEBUG=1`,
+each told on stderr too. `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
+display sync), not by the sound. Not yet: a video in another site's frame (its place in the page
+not known to it). Off-screen pages (composited windows', web views') run at their screen's
 refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:
 the last right-clicked video's numbers over it (fps, drops, late frames, decoder, bitrate,
 buffer). Not yet: video a site's script feeds in pieces (Media Source Extensions; but Twitch's

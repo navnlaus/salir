@@ -22,8 +22,9 @@
 //!              the background, every view's, the last one given
 //!   cosmetic   what pages are given as they start (cosmetic.rs: scriptlets, elements
 //!              hidden), a JSON file: every view's
-//!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in the page's own
-//!              <video> (mpvvideo.rs; libmpv there): every view's
+//!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in salir, drawn
+//!              where the page's own <video> is (videolayer.rs; the page's side, mpvvideo.rs):
+//!              every view's
 //!
 //! Messages from the view: {"address": url} {"title": text} {"icons": [url]}
 //! {"loading": bool, "back": bool, "forward": bool} {"progress": 0..1} {"status": text}
@@ -66,6 +67,9 @@ pub struct WebState {
     pub start: Option<String>,
     /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
     pub video_note: Option<(String, Instant)>,
+    /// Its page's videos mpv plays, drawn by salir where they are (videolayer.rs).
+    #[cfg(target_os = "linux")]
+    pub videos: Vec<crate::videolayer::Video>,
     pub keys: HashSet<String>,
     pub downloads_dir: Option<PathBuf>,
     pub(crate) dialogs: HashMap<u64, JsdialogCallback>,
@@ -324,7 +328,8 @@ pub fn cosmetic_path() -> Option<String> {
     COSMETIC.read().unwrap().clone()
 }
 
-// Video Chromium can't play, played by mpv in the page (mpvvideo.rs): for page processes started from now on.
+// Video Chromium can't play, played by mpv and drawn by salir (videolayer.rs; the page's side,
+// mpvvideo.rs): for page processes started from now on.
 static MPV_VIDEO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_mpv_video(on: bool) {
