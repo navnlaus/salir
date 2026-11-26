@@ -143,8 +143,15 @@ each frame's due: the page's thread isn't in the way (a busy page, Twitch's scri
 duration Infinity (Twitch's player paused one that had an end). The stats overlay lists the last
 minute's stutters (a new frame drawn later than the video's cadence allows); `SALIR_MPV_DEBUG=1`,
 each told on stderr too. `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
-display sync), not by the sound. Not yet: a video in another site's frame (its place in the page
-not known to it). Off-screen pages (composited windows', web views') run at their screen's
+display sync), not by the sound. Its place is told in the page's pixels (its zoom too); a frame's
+video, another site's too, placed by its parents (each tells the frame under it where it is:
+postMessage, unseen by the page's own listeners). As the page scrolls (Chromium's compositor, at
+once; the page's script a frame or two later) it's moved with the scroll CEF tells, and, while
+scrolling, to where its key colour's edges are found in each frame painted (a few columns of it
+read back); the key colour itself anywhere else on such a page drawn clear (a box scrolled, an
+animation: a gap for a frame, not pink). The element's poster shown till mpv has the video's
+size; its picture-in-picture refused, and the video drawn into a canvas nothing (its frame here
+is the key colour). Off-screen pages (composited windows', web views') run at their screen's
 refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:
 the last right-clicked video's numbers over it (fps, drops, late frames, decoder, bitrate,
 buffer). Not yet: video a site's script feeds in pieces (Media Source Extensions; but Twitch's

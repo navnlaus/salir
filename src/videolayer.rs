@@ -190,13 +190,17 @@ unsafe extern "C" fn on_update(shared: *mut c_void) {
     crate::app::schedule_pump(0); // (salir's loop woken: read_pages draws the window again)
 }
 
-/// Where a video goes in its web view, in CSS pixels: the picture (`video`: x, y, w, h, the
-/// element's object-fit applied) and what it's cut to (`clip`: the element's box; where the page's
-/// key colour is made clear).
+/// Where a video goes in its web view, in the page's pixels (CSS pixels times its
+/// devicePixelRatio: the screen's scale, the page's zoom): the picture (`video`: x, y, w, h, the
+/// element's object-fit applied) and what it's cut to (`clip`: the element's box, and its frames';
+/// where the page's key colour is made clear); and the page's scroll as they were measured (None:
+/// it stays put as the page scrolls, fixed): drawn moved by as much as the page has scrolled since
+/// (its scroll's the compositor's, at once; the page's script measures it a frame or two later).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Place {
     pub video: [f32; 4],
     pub clip: [f32; 4],
+    pub scroll: Option<[f32; 2]>,
 }
 
 /// A video, a web view's page's (its frame's, the page's number for it).
@@ -217,6 +221,9 @@ pub struct Video {
     last_frame: Option<Instant>,
     fps: f64, // the video's, for its cadence (stutters)
     error: Option<String>,
+    // Its key colour's edges in its page's last frame (found()): top, bottom (page pixels), and
+    // whether each is the frame's own edge (cut there: not the element's).
+    edges: Option<(f32, f32, bool, bool)>,
 }
 
 impl Video {
@@ -275,7 +282,7 @@ impl Video {
                 std::thread::Builder::new().name("salir-mpv-state".into()).spawn(move || state_thread(h, shared)).ok()
             };
             trace!("mpv video {id}: {url}");
-            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, error: None })
+            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, error: None, edges: None })
         }
     }
 
@@ -329,10 +336,13 @@ impl Video {
     }
 
     /// Drawn: its render context made (`gl` current), its new frame rendered at its place's size
-    /// (`view`: its web view's, window pixels; `scale`: pixels to a CSS pixel), and its layer put
-    /// where it goes, cut to its element and its web view. Its keys (where its page's key colour
-    /// goes clear), in the page's texture's coordinates (0–1), to `keys`.
-    pub fn draw(&mut self, gl: &Rc<Gl>, gpu: &Gpu, view: Option<[f32; 4]>, page: (u32, u32), scale: f32, window: (u32, u32), keys: &mut Vec<[f32; 4]>) {
+    /// (`view`: its web view's, window pixels; `scroll`: its page's now, in its pixels), and its
+    /// layer put where it goes, cut to its element and its web view. Its keys (where its page's
+    /// key colour goes clear), in the page's texture's coordinates (0–1), to `keys`.
+    /// (`moving`: its page scrolled lately: where its key colour was found in the page's frame
+    /// is where it's drawn; else where its page's script said.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, gl: &Rc<Gl>, gpu: &Gpu, view: Option<[f32; 4]>, page: (u32, u32), scroll: (f32, f32), moving: bool, window: (u32, u32), keys: &mut Vec<[f32; 4]>) {
         let Some(l) = lib() else { return };
         if self.render.is_null() {
             if self.error.is_some() {
@@ -359,7 +369,8 @@ impl Video {
         }
         // Where it goes: its picture, cut to its element and its web view (window pixels).
         let at = self.place.zip(view).and_then(|(p, v)| {
-            let px = |r: [f32; 4]| [v[0] + r[0] * scale, v[1] + r[1] * scale, r[2] * scale, r[3] * scale];
+            let (dx, dy) = self.shift(scroll, moving);
+            let px = |r: [f32; 4]| [v[0] + r[0] + dx, v[1] + r[1] + dy, r[2], r[3]];
             let (video, clip) = (px(p.video), px(p.clip));
             let cut = intersect(intersect(video, clip)?, v)?;
             Some((video, clip, cut))
@@ -427,6 +438,60 @@ impl Video {
         if let (Some((_, clip, _)), Some(v)) = (at, view) {
             let (pw, ph) = (page.0.max(1) as f32, page.1.max(1) as f32);
             keys.push([(clip[0] - v[0]) / pw, (clip[1] - v[1]) / ph, (clip[0] + clip[2] - v[0]) / pw, (clip[1] + clip[3] - v[1]) / ph]);
+        }
+    }
+
+    // How far it's moved from where its page's script measured it (page pixels): as far as its
+    // page has scrolled since (`scroll`: as its last frame shows it), and, while it's scrolling,
+    // to where its key colour's edges were found in that frame (the scroll as CEF tells it and
+    // the frame it's in don't always come in the same order).
+    fn shift(&self, scroll: (f32, f32), moving: bool) -> (f32, f32) {
+        let Some(p) = self.place else { return (0.0, 0.0) };
+        let (dx, dy) = p.scroll.map_or((0.0, 0.0), |s| (s[0] - scroll.0, s[1] - scroll.1));
+        let Some((top, bottom, cut_top, cut_bottom)) = self.edges.filter(|_| moving) else { return (dx, dy) };
+        let (t, b) = (p.clip[1] + dy, p.clip[1] + p.clip[3] + dy);
+        let fix = match ((!cut_top).then_some(top - t), (!cut_bottom).then_some(bottom - b)) {
+            (Some(a), Some(b)) if (a - b).abs() <= 3.0 => a,
+            (Some(a), None) | (None, Some(a)) => a,
+            _ => 0.0, // (they don't agree: something over an edge, or the element cut by a box)
+        };
+        (dx, dy + if fix.abs() < 400.0 { fix } else { 0.0 })
+    }
+
+    /// Where to look for its key colour in its page's frame (page pixels across: columns through
+    /// its element), as it's thought to be (`scroll`: as that frame shows it).
+    pub fn columns(&self, scroll: (f32, f32), width: u32) -> Vec<u32> {
+        let Some(p) = self.place else { return vec![] };
+        let (dx, _) = self.shift(scroll, false);
+        let (x0, x1) = ((p.clip[0] + dx).max(0.0), (p.clip[0] + p.clip[2] + dx).min(width as f32 - 1.0));
+        if x1 <= x0 {
+            return vec![];
+        }
+        [0.2, 0.5, 0.8].iter().map(|f| (x0 + (x1 - x0) * f) as u32).collect()
+    }
+
+    /// Its key colour's edges in its page's frame: `columns` (each at its x, top to bottom), near
+    /// where it's thought to be (`scroll`: as that frame shows it).
+    pub fn found(&mut self, columns: &[(u32, &[[u8; 4]])], scroll: (f32, f32)) {
+        self.edges = None;
+        let Some(p) = self.place else { return };
+        let (_, dy) = self.shift(scroll, false);
+        let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+        let mut h = 0;
+        for (_, col) in columns {
+            h = col.len();
+            let (from, to) = (((p.clip[1] + dy - 600.0).max(0.0)) as usize, ((p.clip[1] + p.clip[3] + dy + 600.0) as usize).min(col.len()));
+            // (The key colour, or a see-through grey over it: a control bar's shadow. BGRA.)
+            let key = |c: &[u8; 4]| c[2] >= 150 && c[0] >= 150 && c[2].abs_diff(c[0]) <= 16 && c[2].saturating_sub(c[1]) >= 120;
+            if let Some(y) = (from..to).find(|&y| key(&col[y])) {
+                top = top.min(y as f32);
+            }
+            if let Some(y) = (from..to).rev().find(|&y| key(&col[y])) {
+                bottom = bottom.max(y as f32 + 1.0);
+            }
+        }
+        if top <= bottom {
+            self.edges = Some((top, bottom, top <= 0.0, bottom >= h as f32));
         }
     }
 
@@ -593,7 +658,8 @@ pub fn message(shared: &crate::browser::Shared, frame: &str, op: &str, id: i32, 
                 let n: Vec<f32> = r.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 (n.len() == 4 && n.iter().all(|f| f.is_finite())).then(|| [n[0], n[1], n[2], n[3]])
             };
-            let place = rect("video").zip(rect("clip")).map(|(video, clip)| Place { video, clip });
+            let scroll = v.get("scroll").and_then(|s| s.as_array()).map(|s| s.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect::<Vec<f32>>()).filter(|s| s.len() == 2 && s.iter().all(|f| f.is_finite())).map(|s| [s[0], s[1]]);
+            let place = rect("video").zip(rect("clip")).map(|(video, clip)| Place { video, clip, scroll });
             if web.videos[i].place != place {
                 web.videos[i].place = place;
                 st.painted = true;

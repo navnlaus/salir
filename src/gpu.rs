@@ -40,6 +40,11 @@ struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       return c;
     }
   }
+  // (A page with videos: its key colour anywhere drawn clear, not shown, where it's got ahead of
+  // where its videos are known to be: scrolled in a box, moved, as the page's script measures it.)
+  if (place.pad.x > 0.5 && c.a > 0.98 && c.r > 0.96 && c.b > 0.96 && c.g < 0.04) {
+    return vec4f(0.0);
+  }
   return c;
 }
 "#;
@@ -112,7 +117,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 2, resource: place.as_entire_binding() },
             ],
         });
-        Layer { bind, place, at: None, uv: FULL, flip: false, keys: vec![] }
+        Layer { bind, place, at: None, uv: FULL, flip: false, keys: vec![], anywhere: false }
     }
 
     /// A texture of the page's (or an embed's): drawn into, and from.
@@ -124,7 +129,7 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }
@@ -146,6 +151,49 @@ impl Gpu {
         }
         self.queue.submit([encoder.finish()]);
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    /// Columns of `texture`'s pixels (a page's, PAGE_FORMAT: BGRA), one at each of `xs`, top to
+    /// bottom; read back, waited for (a page's frame just copied: videolayer.rs finds its videos'
+    /// key colour in it).
+    pub fn read_columns(&self, texture: &wgpu::Texture, xs: &[u32]) -> Vec<Vec<[u8; 4]>> {
+        // (Rows of 256 bytes, as copies want: 64 pixels wide, the column one of them.)
+        const ROW: u32 = 256;
+        let (w, h) = (texture.width(), texture.height());
+        let wide = w.min(ROW / 4);
+        let size = (xs.len() as u64 * h as u64 * ROW as u64).max(4);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("columns"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let x0s: Vec<u32> = xs.iter().map(|&x| x.min(w - 1).saturating_sub(wide / 2).min(w - wide)).collect();
+        for (i, &x0) in x0s.iter().enumerate() {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: 0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: i as u64 * h as u64 * ROW as u64, bytes_per_row: Some(ROW), rows_per_image: Some(h) } },
+                wgpu::Extent3d { width: wide, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let Ok(data) = slice.get_mapped_range() else { return vec![] };
+        let columns = xs
+            .iter()
+            .zip(&x0s)
+            .enumerate()
+            .map(|(i, (&x, &x0))| {
+                let at = (x.min(w - 1) - x0) as usize * 4;
+                (0..h as usize)
+                    .map(|y| {
+                        let o = (i * h as usize + y) * ROW as usize + at;
+                        [data[o], data[o + 1], data[o + 2], data[o + 3]]
+                    })
+                    .collect()
+            })
+            .collect();
+        drop(data);
+        buffer.unmap();
+        columns
     }
 
     /// One window's frame: `background`, then each layer at its place (in order), shown.
@@ -243,12 +291,13 @@ pub struct Layer {
     uv: [f32; 4],
     flip: bool,
     keys: Vec<[f32; 4]>,
+    anywhere: bool,
 }
 
 impl Layer {
     // Where it goes, in clip space (left, top, right, bottom); `flip`: it's upside down (GL's).
     fn place(&self, queue: &wgpu::Queue, rect: [f32; 4], flip: bool) {
-        let mut data = vec![rect[0], rect[1], rect[2], rect[3], self.uv[0], self.uv[1], self.uv[2], self.uv[3], if flip { 1.0 } else { 0.0 }, self.keys.len() as f32, 0.0, 0.0];
+        let mut data = vec![rect[0], rect[1], rect[2], rect[3], self.uv[0], self.uv[1], self.uv[2], self.uv[3], if flip { 1.0 } else { 0.0 }, self.keys.len() as f32, if self.anywhere { 1.0 } else { 0.0 }, 0.0];
         for i in 0..MAX_KEYS {
             data.extend(self.keys.get(i).copied().unwrap_or_default());
         }
@@ -277,11 +326,13 @@ impl Layer {
     }
 
     /// Where its key colour's drawn clear (its texture's coordinates: left, top, right, bottom,
-    /// 0–1; 4 at most): a web page's, where its videos are.
-    pub fn set_keys(&mut self, queue: &wgpu::Queue, keys: &[[f32; 4]]) {
+    /// 0–1; 4 at most): a web page's, where its videos are; `anywhere`: the key colour itself,
+    /// exactly, drawn clear anywhere (a page with videos).
+    pub fn set_keys(&mut self, queue: &wgpu::Queue, keys: &[[f32; 4]], anywhere: bool) {
         let keys: Vec<[f32; 4]> = keys.iter().take(MAX_KEYS).copied().collect();
-        if keys != self.keys {
+        if keys != self.keys || anywhere != self.anywhere {
             self.keys = keys;
+            self.anywhere = anywhere;
             if let Some(rect) = self.at {
                 self.place(queue, rect, self.flip);
             }

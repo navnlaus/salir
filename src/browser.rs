@@ -269,6 +269,13 @@ wrap_v8_handler! {
     }
 }
 
+// A scroll offset told this soon after a frame's painted is that frame's (on_scroll_offset_changed);
+// one no frame's followed this long, the last one's (app.rs: read_pages).
+const SCROLL_WITH_PAINT: std::time::Duration = std::time::Duration::from_millis(3);
+pub const SCROLL_SETTLED: std::time::Duration = std::time::Duration::from_millis(30);
+/// A page scrolled this lately is scrolling (videolayer.rs: its videos found in its frames).
+pub const SCROLLING: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// What a window and its page share (all on the main thread: CEF's callbacks come
 /// from work(), called there).
 #[derive(Default)]
@@ -314,6 +321,11 @@ pub struct PageState {
     pub(crate) browser: Option<Browser>,
     /// Frames a second, off screen: its window's screen's refresh rate (60 if unknown).
     pub frame_rate: i32,
+    /// Its root's scroll offset (CEF's: on_scroll_offset_changed), and as its last frame painted shows it.
+    pub scroll: (f64, f64),
+    pub shown_scroll: (f64, f64),
+    pub painted_at: Option<std::time::Instant>,
+    pub scrolled_at: Option<std::time::Instant>,
 }
 
 impl PageState {
@@ -359,6 +371,18 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
+        // Its root's scroll offset (videolayer.rs: a video moved with it), as the frame painted
+        // shows it (shown_scroll): told just before that frame's painted, or just after (within a
+        // millisecond either way, measured: CEF's order varies).
+        fn on_scroll_offset_changed(&self, _browser: Option<&mut Browser>, x: f64, y: f64) {
+            let mut state = self.shared.state.borrow_mut();
+            state.scroll = (x, y);
+            state.scrolled_at = Some(std::time::Instant::now());
+            if state.painted_at.is_some_and(|t| t.elapsed() < SCROLL_WITH_PAINT) {
+                state.shown_scroll = (x, y);
+            }
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 let (w, h) = self.shared.state.borrow().size;
@@ -415,6 +439,26 @@ wrap_render_handler! {
             let target = state.target(gpu, type_ == PaintElementType::POPUP, width, height).clone();
             gpu.copy(&state.imported[&key], &target);
             state.painted = true;
+            if type_ != PaintElementType::POPUP {
+                state.shown_scroll = state.scroll;
+                state.painted_at = Some(std::time::Instant::now());
+                // Its videos' key colour found in it, while it's scrolling (videolayer.rs).
+                #[cfg(target_os = "linux")]
+                if state.scrolled_at.is_some_and(|t| t.elapsed() < SCROLLING) {
+                    let scale = state.scale;
+                    let scroll = ((state.shown_scroll.0 as f32) * scale, (state.shown_scroll.1 as f32) * scale);
+                    if let Some(web) = &mut state.web {
+                        for v in &mut web.videos {
+                            let xs = v.columns(scroll, target.width());
+                            if !xs.is_empty() {
+                                let cols = gpu.read_columns(&target, &xs);
+                                let cols: Vec<(u32, &[[u8; 4]])> = xs.iter().copied().zip(cols.iter().map(|c| c.as_slice())).collect();
+                                v.found(&cols, scroll);
+                            }
+                        }
+                    }
+                }
+            }
             state.last[(type_ == PaintElementType::POPUP) as usize] = Some(key);
             state.settle_at = Some(std::time::Instant::now() + SETTLE);
             trace!("{} painted, shared: {width}×{height}", if type_ == PaintElementType::POPUP { "popup" } else { "page" });
@@ -436,6 +480,10 @@ wrap_render_handler! {
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
             state.painted = true;
+            if type_ != PaintElementType::POPUP {
+                state.shown_scroll = state.scroll;
+                state.painted_at = Some(std::time::Instant::now());
+            }
             trace!("page painted, through memory: {w}×{h}");
         }
     }

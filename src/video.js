@@ -27,6 +27,100 @@
   const players = new WeakMap(); // element -> its player
   const live = new Set(); // (for unload)
 
+  // Places are told salir in pixels of the page's (CSS pixels times devicePixelRatio: the
+  // screen's scale and the page's zoom), in its top frame's viewport.
+  const intersect = (a, b) => {
+    const x = Math.max(a[0], b[0]), y = Math.max(a[1], b[1]);
+    const w = Math.min(a[0] + a[2], b[0] + b[2]) - x, h = Math.min(a[1] + a[3], b[1] + b[3]) - y;
+    return w > 0 && h > 0 ? [x, y, w, h] : null;
+  };
+  // An element's content box (CSS pixels, its frame's viewport).
+  const contentBox = (el, style) => {
+    const r = el.getBoundingClientRect(), px = (k) => parseFloat(style[k]) || 0;
+    const x = r.left + px("borderLeftWidth") + px("paddingLeft"), y = r.top + px("borderTopWidth") + px("paddingTop");
+    return [x, y, r.right - px("borderRightWidth") - px("paddingRight") - x, r.bottom - px("borderBottomWidth") - px("paddingBottom") - y];
+  };
+  // It stays put as the page scrolls (it or a parent fixed, or sticky): salir doesn't move it with
+  // the page's scroll (below).
+  const stays = (el) => {
+    for (let n = el; n; n = n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentNode) {
+      if (n.nodeType !== 1) continue;
+      const pos = getComputedStyle(n).position;
+      if (pos === "fixed" || pos === "sticky") return true;
+    }
+    return false;
+  };
+
+  // Frames: where this one is in the page. The top frame's at 0; another's told by its parent, at
+  // each refresh while it asks (it has a video, or a frame under it does): its place and what it's
+  // cut to (pixels, the top's viewport), the page's scroll as that was measured, and whether it
+  // stays put as the page scrolls. (A frame of another site can't see its place itself.) The
+  // messages aren't the page's: its own listeners never see them.
+  const FRAME_KEY = "__salirVideoFrame";
+  const isTop = window === window.parent;
+  let frameAt = null;
+  const asking = new Map(); // a frame's window -> until when it's told
+  let asked = 0;
+  const want = () => {
+    if (isTop || performance.now() - asked < 250) return;
+    asked = performance.now();
+    try {
+      window.parent.postMessage({ [FRAME_KEY]: "want" }, "*");
+    } catch { /* gone */ }
+  };
+  // This frame's place: {x, y, clip, scroll, stays}, or null (not known yet).
+  const here = () => {
+    if (isTop) return { x: 0, y: 0, clip: null, scroll: [scrollX * devicePixelRatio, scrollY * devicePixelRatio], stays: false };
+    return frameAt && performance.now() - frameAt.at < 1000 ? frameAt : null;
+  };
+  let relaying = false;
+  const relay = () => {
+    const now = performance.now();
+    for (const [w, until] of asking) if (until < now) asking.delete(w);
+    if (!asking.size) return void (relaying = false);
+    want();
+    const me = here();
+    if (me) {
+      const d = devicePixelRatio, frames = document.querySelectorAll("iframe, frame");
+      for (const [w] of asking) {
+        const f = [...frames].find((f) => f.contentWindow === w);
+        if (!f) continue;
+        const b = contentBox(f, getComputedStyle(f)), box = [me.x + b[0] * d, me.y + b[1] * d, b[2] * d, b[3] * d];
+        const clip = me.clip ? intersect(box, me.clip) : box;
+        if (clip) w.postMessage({ [FRAME_KEY]: { x: box[0], y: box[1], clip, scroll: me.scroll, stays: me.stays || stays(f) } }, "*");
+      }
+    }
+    requestAnimationFrame(relay);
+  };
+  addEventListener("message", (e) => {
+    const m = e.data?.[FRAME_KEY];
+    if (!m) return;
+    e.stopImmediatePropagation();
+    if (m === "want" && e.source) {
+      asking.set(e.source, performance.now() + 1000);
+      if (!relaying) (relaying = true), requestAnimationFrame(relay);
+    } else if (typeof m === "object" && e.source === window.parent) frameAt = { ...m, at: performance.now() };
+  }, true);
+
+  // What only Chromium's own picture could be: picture-in-picture, and the video drawn into a
+  // canvas (its frame here is the key colour: nothing drawn instead).
+  const V = HTMLVideoElement.prototype;
+  const nativePip = V.requestPictureInPicture;
+  if (nativePip) {
+    V.requestPictureInPicture = function () {
+      return players.has(this) ? Promise.reject(new DOMException("Picture-in-picture isn't available for this video", "NotSupportedError")) : nativePip.call(this);
+    };
+  }
+  for (const C of [globalThis.CanvasRenderingContext2D, globalThis.OffscreenCanvasRenderingContext2D]) {
+    const draw = C?.prototype.drawImage;
+    if (draw) {
+      C.prototype.drawImage = function (img, ...rest) {
+        if (players.has(img)) return;
+        return draw.call(this, img, ...rest);
+      };
+    }
+  }
+
   // What mpv plays that Chromium here doesn't: said to be playable, so players give it to the element.
   M.canPlayType = function (type) {
     const t = String(type).toLowerCase();
@@ -202,40 +296,25 @@
     // Where the picture is, to salir: the element's box (CSS pixels, in the page's viewport: a
     // frame's offset in its parents' added, where they're the page's own) and the video in it, as
     // its object-fit and object-position have it; told as it changes. Nothing: not shown.
-    let style = null, styleAt = 0, told = "";
+    let style = null, styleAt = 0, still = false, told = "";
     const place = () => {
       let where = null;
-      if (el.isConnected && !document.hidden && p.w > 0 && p.h > 0) {
+      const me = here();
+      want(); // (its frame's place asked of its parent: it has a video)
+      if (me && el.isConnected && !document.hidden && p.w > 0 && p.h > 0) {
         const now = performance.now();
-        if (!style || now - styleAt > 500) (style = getComputedStyle(el)), (styleAt = now);
-        const r = el.getBoundingClientRect(), px = (k) => parseFloat(style[k]) || 0;
-        const box = [r.left + px("borderLeftWidth") + px("paddingLeft"), r.top + px("borderTopWidth") + px("paddingTop"), 0, 0];
-        box[2] = r.width - (box[0] - r.left) - px("borderRightWidth") - px("paddingRight");
-        box[3] = r.height - (box[1] - r.top) - px("borderBottomWidth") - px("paddingBottom");
+        if (!style || now - styleAt > 500) (style = getComputedStyle(el)), (still = stays(el)), (styleAt = now);
+        const box = contentBox(el, style);
         if (box[2] > 1 && box[3] > 1 && style.visibility !== "hidden" && style.display !== "none" && Number(style.opacity) > 0) {
           const fit = style.objectFit || "contain", sx = box[2] / p.w, sy = box[3] / p.h;
           const k = fit === "fill" ? null : fit === "cover" ? Math.max(sx, sy) : fit === "none" ? 1 : fit === "scale-down" ? Math.min(1, sx, sy) : Math.min(sx, sy);
           const [vw, vh] = k === null ? [box[2], box[3]] : [p.w * k, p.h * k];
           const at = (v, free) => (/%$/.test(v) ? (parseFloat(v) / 100) * free : /px$/.test(v) ? parseFloat(v) : v === "left" || v === "top" ? 0 : v === "right" || v === "bottom" ? free : free / 2);
           const [ox = "50%", oy = "50%"] = (style.objectPosition || "50% 50%").split(/\s+/);
-          const video = [box[0] + at(ox, box[2] - vw), box[1] + at(oy, box[3] - vh), vw, vh];
-          // (In a frame: its place in each parent that's the page's own; another site's, not known.)
-          let off = [0, 0], w = window, known = true;
-          while (w !== w.parent) {
-            let fe = null;
-            try {
-              fe = w.frameElement;
-            } catch { /* another site's */ }
-            if (!fe) {
-              known = false;
-              break;
-            }
-            const fr = fe.getBoundingClientRect();
-            off = [off[0] + fr.left + fe.clientLeft, off[1] + fr.top + fe.clientTop];
-            w = w.parent;
-          }
-          const move = (a) => [a[0] + off[0], a[1] + off[1], a[2], a[3]].map((n) => Math.round(n * 100) / 100);
-          if (known) where = { video: move(video), clip: move(box) };
+          const d = devicePixelRatio, px = (r) => [me.x + r[0] * d, me.y + r[1] * d, r[2] * d, r[3] * d].map((n) => Math.round(n * 100) / 100);
+          const video = px([box[0] + at(ox, box[2] - vw), box[1] + at(oy, box[3] - vh), vw, vh]);
+          const clip = me.clip ? intersect(px(box), me.clip) : px(box);
+          if (clip) where = { video, clip, ...(me.stays || still ? {} : { scroll: me.scroll.map((n) => Math.round(n * 100) / 100) }) };
         }
       }
       const json = where ? JSON.stringify(where) : "";
@@ -249,7 +328,8 @@
         if ((p.detached ??= Date.now()) && Date.now() - p.detached > 5000) return release(p);
       } else p.detached = null;
       if (performance.now() - p.lastState > 100) update(p);
-      if (p.keySize !== `${p.w}x${p.h}` || performance.now() - (p.keyAt ?? 0) > 1000) keyFrame();
+      // (Till mpv knows the video's size: no frame, the element's poster shown.)
+      if (p.w > 0 && (p.keySize !== `${p.w}x${p.h}` || performance.now() - (p.keyAt ?? 0) > 1000)) keyFrame();
       place();
       requestAnimationFrame(tick);
     };

@@ -421,6 +421,13 @@ impl App {
                 #[cfg(not(target_os = "linux"))]
                 let _ = page;
                 let mut st = shared.state.borrow_mut();
+                // (A scroll offset no frame's followed: the last frame's, its videos drawn by it.)
+                if st.scroll != st.shown_scroll && st.scrolled_at.is_some_and(|t| t.elapsed() > browser::SCROLL_SETTLED) {
+                    st.shown_scroll = st.scroll;
+                    if let Some(window) = &window {
+                        window.request_redraw();
+                    }
+                }
                 // Its videos (videolayer.rs): drawn again for a new frame; their state to their page.
                 #[cfg(target_os = "linux")]
                 if let Some(web) = &mut st.web {
@@ -783,17 +790,24 @@ impl App {
                     let page_size = st.page.as_ref().map_or((1, 1), |(t, _)| (t.width(), t.height()));
                     // Its videos (videolayer.rs) under it, where they are; its key colour clear there.
                     let mut keys = vec![];
+                    let mut videos = false;
+                    // (CEF's scroll offset: CSS pixels; the page's, times the screen's scale.)
+                    #[cfg(target_os = "linux")]
+                    let scroll = ((st.shown_scroll.0 as f32) * scale, (st.shown_scroll.1 as f32) * scale);
+                    #[cfg(target_os = "linux")]
+                    let moving = st.scrolled_at.is_some_and(|t| t.elapsed() < browser::SCROLLING);
                     #[cfg(target_os = "linux")]
                     if let (Some(web), Some(gl)) = (&mut st.web, &gl) {
                         let view = px.map(|r| [r[0], r[1], page_size.0 as f32, page_size.1 as f32]);
                         for v in &mut web.videos {
-                            v.draw(gl, &gpu, view, page_size, scale, (ww, wh), &mut keys);
+                            v.draw(gl, &gpu, view, page_size, scroll, moving, (ww, wh), &mut keys);
                         }
+                        videos = !web.videos.is_empty();
                     }
                     if let Some((t, l)) = &mut st.page {
                         let at = px.map(|r| [r[0], r[1], t.width() as f32, t.height() as f32]);
                         l.put(&gpu.queue, at, (ww, wh), false);
-                        l.set_keys(&gpu.queue, &keys);
+                        l.set_keys(&gpu.queue, &keys, videos);
                     }
                     if let Some((t, l)) = &mut st.popup {
                         let at = popup_at.map(|[x, y]| [x, y, t.width() as f32, t.height() as f32]);
