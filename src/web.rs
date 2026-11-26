@@ -746,6 +746,16 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     if let (Some(text), Some(h)) = (str_of("paste"), &host) {
         h.ime_commit_text(Some(&text.into()), Some(&Range { from: u32::MAX, to: u32::MAX }), 0);
     }
+    // The video last right-clicked: its stats over it, or not (every frame told: it may be in one).
+    if m.get("videoStats").is_some() {
+        let mut ids = CefStringList::new();
+        browser.frame_identifiers(Some(&mut ids));
+        for id in ids {
+            if let (Some(f), Some(mut msg)) = (browser.frame_by_identifier(Some(&id.as_str().into())), process_message_create(Some(&crate::mpvvideo::STATS.into()))) {
+                f.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+            }
+        }
+    }
     if let (Some(_), Some(h)) = (m.get("devtools"), &host) {
         let info = WindowInfo { runtime_style: RuntimeStyle::ALLOY, ..Default::default() };
         h.show_dev_tools(Some(&info), None, None, None);

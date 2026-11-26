@@ -1,7 +1,8 @@
 //! Video Chromium can't play (H.264, AAC, HEVC: CEF's builds have no such codecs) played by
 //! mpv, into the page's own <video> (its controls, captions, CSS all the site's still): in a
 //! web view's page process, libmpv (loaded when first needed) decodes and renders each frame
-//! into memory (its software renderer: "rgb0"), and video.js (run in the page before its own
+//! into memory (its software renderer: "rgb0"; the decoding on the GPU, NVDEC's, VA-API's, where
+//! there's one; OpenGL's renderer with SALIR_MPV_GPU=1: see GpuOut), and video.js (run in the page before its own
 //! scripts) gives the frames to the element through a generated video track
 //! (MediaStreamTrackGenerator), mpv playing the sound, and makes the element behave as if
 //! Chromium played it (play, pause, currentTime, duration, its events: mpv's).
@@ -14,12 +15,13 @@ use cef::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const SWITCH: &str = "salir-mpv-video";
 /// A video's address, to the browser process: the context menu about to come is over it.
 pub const NOTE: &str = "salir-video-note";
+/// To a page's frames: the stats overlay of the video last right-clicked, shown or hidden (video.js).
+pub const STATS: &str = "salir-video-stats";
 pub const VIDEO_JS: &str = include_str!("video.js");
 
 // libmpv's functions (client.h, render.h), loaded at run time: salir needs no libmpv to build.
@@ -38,6 +40,7 @@ struct Lib {
     render_context_update: unsafe extern "C" fn(*mut c_void) -> u64,
     render_context_render: unsafe extern "C" fn(*mut c_void, *mut RenderParam) -> c_int,
     render_context_free: unsafe extern "C" fn(*mut c_void),
+    render_context_report_swap: unsafe extern "C" fn(*mut c_void),
 }
 
 #[repr(C)]
@@ -61,6 +64,28 @@ struct EndFile {
 }
 
 const PARAM_API_TYPE: c_int = 1;
+const PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+const PARAM_OPENGL_FBO: c_int = 3;
+const PARAM_FLIP_Y: c_int = 4;
+
+#[repr(C)]
+struct GlInitParams {
+    get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct GlFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+unsafe extern "C" fn gl_proc(_: *mut c_void, name: *const c_char) -> *mut c_void {
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    crate::gl::proc_address(&name) as *mut c_void
+}
 const PARAM_SW_SIZE: c_int = 17;
 const PARAM_SW_FORMAT: c_int = 18;
 const PARAM_SW_STRIDE: c_int = 19;
@@ -101,6 +126,7 @@ fn lib() -> Option<&'static Lib> {
             render_context_update: sym!("mpv_render_context_update"),
             render_context_render: sym!("mpv_render_context_render"),
             render_context_free: sym!("mpv_render_context_free"),
+            render_context_report_swap: sym!("mpv_render_context_report_swap"),
         })
     })
     .as_ref()
@@ -111,22 +137,396 @@ pub fn available() -> bool {
     lib().is_some()
 }
 
+// What a player's render thread and the page's share.
+struct Shared {
+    inner: Mutex<Inner>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Inner {
+    dirty: bool, // mpv has a new frame for the render thread
+    quit: bool,
+    max: (i32, i32), // the element's size on screen (pixels): frames no bigger
+    latest: Option<(Vec<u8>, i32, i32)>, // the newest frame rendered, not yet taken (RGBX, tight)
+    spare: Vec<Vec<u8>>, // buffers to render into again
+    posted: bool, // the page told of a frame (its task posted), not yet taken
+    rendered: u64,
+    render_us: u64, // the render thread's time, all frames
+    skipped: u64, // frames rendered and replaced before the page took them
+    gpu: bool, // rendered on the GPU
+    ready_at: Option<std::time::Instant>, // when the newest frame was ready
+    last_ready: Option<std::time::Instant>,
+    max_render_gap_us: u64, // the longest time between two frames ready (since stats were last read)
+    max_wait_us: u64, // the longest a frame waited for the page to take it
+}
+
+// mpv's handle, given to the render thread (its render context is made and used there).
+struct Handles(*mut c_void);
+unsafe impl Send for Handles {}
+
 struct Player {
     mpv: *mut c_void,
-    render: *mut c_void,
-    // Set by mpv (its thread) when there's a new frame to render; boxed: its address is mpv's.
-    update: Box<Arc<AtomicBool>>,
-    buffer: Vec<u8>,
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
     loaded: bool,
     error: Option<String>,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        self.shared.inner.lock().unwrap().quit = true;
+        self.shared.wake.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
         if let Some(l) = lib() {
-            unsafe {
-                (l.render_context_free)(self.render);
-                (l.terminate_destroy)(self.mpv);
+            unsafe { (l.terminate_destroy)(self.mpv) };
+        }
+    }
+}
+
+unsafe extern "C" fn on_update(shared: *mut c_void) {
+    let shared = unsafe { &*(shared as *const Shared) };
+    shared.inner.lock().unwrap().dirty = true;
+    shared.wake.notify_one();
+}
+
+// A player's render thread: each new frame of mpv's rendered (converted, scaled to the element's
+// size) off the page's thread, the newest kept for the page to take. On the GPU where it can be
+// (an EGL context of its own: mpv's OpenGL renderer, the decoder's frames on the GPU too, NVDEC's,
+// VA-API's: only the finished frame read back); else by mpv's software renderer.
+fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
+    let Some(l) = lib() else { return };
+    let mpv = mpv.0;
+    let gpu = GpuOut::new();
+    let render = unsafe {
+        let mut render = std::ptr::null_mut();
+        let made = match &gpu {
+            Some(_) => {
+                let mut init = GlInitParams { get_proc_address: gl_proc, ctx: std::ptr::null_mut() };
+                let api = c"opengl";
+                let mut params = [RenderParam { kind: PARAM_API_TYPE, data: api.as_ptr() as *mut c_void }, RenderParam { kind: PARAM_OPENGL_INIT_PARAMS, data: &mut init as *mut GlInitParams as *mut c_void }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
+                (l.render_context_create)(&mut render, mpv, params.as_mut_ptr()) >= 0
+            }
+            None => false,
+        };
+        let gpu_ok = made;
+        if !made {
+            let sw = c"sw";
+            let mut params = [RenderParam { kind: PARAM_API_TYPE, data: sw.as_ptr() as *mut c_void }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
+            if (l.render_context_create)(&mut render, mpv, params.as_mut_ptr()) < 0 {
+                return;
+            }
+        }
+        // (Decoded on the GPU and kept there for its renderer; or decoded on it and copied back for the CPU's.)
+        let hwdec = std::env::var("SALIR_MPV_HWDEC").ok().map(|h| cstr(&h)); // (tests: another way to decode)
+        (l.set_property_string)(mpv, c"hwdec".as_ptr(), hwdec.as_ref().map_or(if gpu_ok { c"auto".as_ptr() } else { c"auto-copy".as_ptr() }, |h| h.as_ptr()));
+        shared.inner.lock().unwrap().gpu = gpu_ok;
+        trace!("mpv video {id}: rendered {}", if gpu_ok { "on the GPU (OpenGL)" } else { "by the CPU" });
+        (l.render_context_set_update_callback)(render, Some(on_update), Arc::as_ptr(&shared) as *mut c_void);
+        // Its address loaded once there's a renderer (before, mpv finds no video output: sound only).
+        let args = [c"loadfile".as_ptr(), url.as_ptr(), std::ptr::null()];
+        (l.command)(mpv, args.as_ptr());
+        render
+    };
+    let mut gpu = gpu.filter(|_| shared.inner.lock().unwrap().gpu);
+    let mut delayed = false;
+    loop {
+        let max = {
+            let mut i = shared.inner.lock().unwrap();
+            while !i.dirty && !i.quit {
+                i = shared.wake.wait(i).unwrap();
+            }
+            if i.quit {
+                break;
+            }
+            i.dirty = false;
+            i.max
+        };
+        let started = std::time::Instant::now();
+        if unsafe { (l.render_context_update)(render) } & UPDATE_FRAME == 0 {
+            continue;
+        }
+        let size = || -> Option<(i32, i32)> { Some((get(l, mpv, "dwidth")?.parse().ok()?, get(l, mpv, "dheight")?.parse().ok()?)) };
+        let Some((vw, vh)) = size().filter(|(w, h)| *w > 0 && *h > 0) else { continue };
+        let scale = (max.0.max(16) as f64 / vw as f64).min(max.1.max(16) as f64 / vh as f64).min(1.0);
+        // (Its width a multiple of 16: rows of a multiple of 64 bytes, tight, as mpv renders fastest.)
+        let (w, h) = (((vw as f64 * scale) as i32 & !15).max(16), ((vh as f64 * scale) as i32 & !1).max(2));
+        let stride = w as usize * 4;
+        let mut buf = shared.inner.lock().unwrap().spare.pop().unwrap_or_default();
+        let shown = match &mut gpu {
+            Some(g) => g.render(l, render, w, h, &mut buf),
+            None => render_sw(l, render, w, h, stride, &mut buf).then_some((w, h)),
+        };
+        let Some((w, h)) = shown else {
+            shared.inner.lock().unwrap().spare.push(buf);
+            continue;
+        };
+        // (Read back a frame late on the GPU: the sound a frame later too, to match.)
+        if gpu.is_some() && !delayed {
+            if let Some(fps) = get(l, mpv, "container-fps").and_then(|f| f.parse::<f64>().ok()).filter(|f| *f > 1.0) {
+                let delay = cstr(&format!("{:.4}", 1.0 / fps));
+                unsafe { (l.set_property_string)(mpv, c"audio-delay".as_ptr(), delay.as_ptr()) };
+                delayed = true;
+            }
+        }
+        let mut i = shared.inner.lock().unwrap();
+        if let Some((old, _, _)) = i.latest.replace((buf, w, h)) {
+            i.skipped += 1;
+            if i.spare.len() < 3 {
+                i.spare.push(old);
+            }
+        }
+        i.rendered += 1;
+        i.render_us += started.elapsed().as_micros() as u64;
+        let now = std::time::Instant::now();
+        if let Some(last) = i.last_ready {
+            i.max_render_gap_us = i.max_render_gap_us.max((now - last).as_micros() as u64);
+        }
+        i.last_ready = Some(now);
+        i.ready_at = Some(now);
+        // The page told at once (not at its next animation frame: a frame a refresh late, now and then).
+        if !std::mem::replace(&mut i.posted, true) {
+            drop(i);
+            post_task(ThreadId::RENDERER, Some(&mut FrameTask::new(id)));
+        }
+    }
+    // (Freed here, its context current: before mpv itself, which the page's thread ends.)
+    unsafe { (l.render_context_free)(render) };
+    drop(gpu);
+}
+
+// mpv's software renderer into `buf` (RGBX, tight, made opaque).
+fn render_sw(l: &Lib, render: *mut c_void, w: i32, h: i32, stride: usize, buf: &mut Vec<u8>) -> bool {
+    buf.resize(stride * h as usize + 64, 0);
+    let off = buf.as_ptr().align_offset(64);
+    let ptr = unsafe { buf.as_mut_ptr().add(off) };
+    let mut size = [w, h];
+    let mut stride_v = stride;
+    let format = c"rgb0";
+    let mut params = [
+        RenderParam { kind: PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
+        RenderParam { kind: PARAM_SW_FORMAT, data: format.as_ptr() as *mut c_void },
+        RenderParam { kind: PARAM_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
+        RenderParam { kind: PARAM_SW_POINTER, data: ptr as *mut c_void },
+        RenderParam { kind: 0, data: std::ptr::null_mut() },
+    ];
+    if unsafe { (l.render_context_render)(render, params.as_mut_ptr()) } < 0 {
+        return false;
+    }
+    // Tight, from its start; its "0" bytes made opaque (Chromium takes RGBX's fourth byte as alpha).
+    if off > 0 {
+        buf.copy_within(off..off + stride * h as usize, 0);
+    }
+    buf.truncate(stride * h as usize);
+    for px in buf.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    true
+}
+
+// The GPU's way: an EGL context (salir's gl.rs) and a framebuffer mpv renders into, read back.
+#[allow(non_snake_case)]
+struct GpuOut {
+    #[allow(dead_code)] // (kept: its context, current on this thread)
+    gl: crate::gl::Gl,
+    fbo: u32,
+    tex: u32,
+    size: (i32, i32),
+    // Frames read back without waiting: into one of two pixel buffers, collected a frame later
+    // (waiting for the GPU there and then stalled it now and then, a frame 2 or 3 refreshes late).
+    pbos: [u32; 2],
+    next: usize,
+    pending: Option<(usize, *const c_void, i32, i32)>, // (its buffer, its fence, size)
+    GenBuffers: unsafe extern "C" fn(i32, *mut u32),
+    DeleteBuffers: unsafe extern "C" fn(i32, *const u32),
+    BindBuffer: unsafe extern "C" fn(u32, u32),
+    BufferData: unsafe extern "C" fn(u32, isize, *const c_void, u32),
+    MapBufferRange: unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void,
+    UnmapBuffer: unsafe extern "C" fn(u32) -> u8,
+    FenceSync: unsafe extern "C" fn(u32, u32) -> *const c_void,
+    ClientWaitSync: unsafe extern "C" fn(*const c_void, u32, u64) -> u32,
+    DeleteSync: unsafe extern "C" fn(*const c_void),
+    GenTextures: unsafe extern "C" fn(i32, *mut u32),
+    DeleteTextures: unsafe extern "C" fn(i32, *const u32),
+    BindTexture: unsafe extern "C" fn(u32, u32),
+    TexImage2D: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    GenFramebuffers: unsafe extern "C" fn(i32, *mut u32),
+    DeleteFramebuffers: unsafe extern "C" fn(i32, *const u32),
+    BindFramebuffer: unsafe extern "C" fn(u32, u32),
+    FramebufferTexture2D: unsafe extern "C" fn(u32, u32, u32, u32, i32),
+    ReadPixels: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
+    PixelStorei: unsafe extern "C" fn(u32, i32),
+}
+
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_RGBA: u32 = 0x1908;
+const GL_RGBA8: i32 = 0x8058;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+const GL_STREAM_READ: u32 = 0x88E1;
+const GL_MAP_READ_BIT: u32 = 0x0001;
+const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+const GL_SYNC_FLUSH_COMMANDS_BIT: u32 = 0x0001;
+const GL_TIMEOUT_EXPIRED: u32 = 0x911B;
+const GL_WAIT_FAILED: u32 = 0x911D;
+
+impl GpuOut {
+    fn new() -> Option<GpuOut> {
+        // Only with SALIR_MPV_GPU=1. (Measured, 1080p60 shown at 720p, on a GTX 1080 Ti: frames
+        // decoded by NVDEC either way; converted and scaled by OpenGL here, 6 % of a core, but a
+        // frame 2 or 3 refreshes late 1 to 6 times a second, the GPU taken in turns with Chromium's
+        // own process; by the CPU, 10 % of a core, and none late. The CPU's, then.)
+        if std::env::var("SALIR_MPV_GPU").as_deref() != Ok("1") {
+            return None;
+        }
+        let gl = crate::gl::Gl::new("").map_err(|e| trace!("mpv video: no GPU context ({e})")).ok()?;
+        gl.make_current();
+        let f = |name: &str| {
+            let p = gl.proc_address(name);
+            (!p.is_null()).then_some(p)
+        };
+        unsafe {
+            Some(GpuOut {
+                fbo: 0,
+                tex: 0,
+                size: (0, 0),
+                pbos: [0, 0],
+                next: 0,
+                pending: None,
+                GenBuffers: std::mem::transmute(f("glGenBuffers")?),
+                DeleteBuffers: std::mem::transmute(f("glDeleteBuffers")?),
+                BindBuffer: std::mem::transmute(f("glBindBuffer")?),
+                BufferData: std::mem::transmute(f("glBufferData")?),
+                MapBufferRange: std::mem::transmute(f("glMapBufferRange")?),
+                UnmapBuffer: std::mem::transmute(f("glUnmapBuffer")?),
+                FenceSync: std::mem::transmute(f("glFenceSync")?),
+                ClientWaitSync: std::mem::transmute(f("glClientWaitSync")?),
+                DeleteSync: std::mem::transmute(f("glDeleteSync")?),
+                GenTextures: std::mem::transmute(f("glGenTextures")?),
+                DeleteTextures: std::mem::transmute(f("glDeleteTextures")?),
+                BindTexture: std::mem::transmute(f("glBindTexture")?),
+                TexImage2D: std::mem::transmute(f("glTexImage2D")?),
+                GenFramebuffers: std::mem::transmute(f("glGenFramebuffers")?),
+                DeleteFramebuffers: std::mem::transmute(f("glDeleteFramebuffers")?),
+                BindFramebuffer: std::mem::transmute(f("glBindFramebuffer")?),
+                FramebufferTexture2D: std::mem::transmute(f("glFramebufferTexture2D")?),
+                ReadPixels: std::mem::transmute(f("glReadPixels")?),
+                PixelStorei: std::mem::transmute(f("glPixelStorei")?),
+                gl,
+            })
+        }
+    }
+
+    // mpv's frame rendered (by mpv's OpenGL renderer, at w × h), its readback begun; the frame
+    // before's collected into `buf` (RGBA, tight, top row first): Some((w, h)), or None (none yet).
+    fn render(&mut self, l: &Lib, render: *mut c_void, w: i32, h: i32, buf: &mut Vec<u8>) -> Option<(i32, i32)> {
+        unsafe {
+            if self.size != (w, h) {
+                if self.fbo != 0 {
+                    (self.DeleteFramebuffers)(1, &self.fbo);
+                    (self.DeleteTextures)(1, &self.tex);
+                }
+                (self.GenTextures)(1, &mut self.tex);
+                (self.BindTexture)(GL_TEXTURE_2D, self.tex);
+                (self.TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+                (self.GenFramebuffers)(1, &mut self.fbo);
+                (self.BindFramebuffer)(GL_FRAMEBUFFER, self.fbo);
+                (self.FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.tex, 0);
+                self.size = (w, h);
+            }
+            if self.pbos[0] == 0 {
+                (self.GenBuffers)(2, self.pbos.as_mut_ptr());
+            }
+            let mut fbo = GlFbo { fbo: self.fbo as c_int, w, h, internal_format: GL_RGBA8 };
+            // (Not flipped: the image's top row is GL's row 0, the first read back.)
+            let mut flip: c_int = 0;
+            let mut params = [
+                RenderParam { kind: PARAM_OPENGL_FBO, data: &mut fbo as *mut GlFbo as *mut c_void },
+                RenderParam { kind: PARAM_FLIP_Y, data: &mut flip as *mut c_int as *mut c_void },
+                RenderParam { kind: 0, data: std::ptr::null_mut() },
+            ];
+            if (l.render_context_render)(render, params.as_mut_ptr()) < 0 {
+                return None;
+            }
+            // (Each frame's "shown" told: mpv's timing keeps better, measured.)
+            (l.render_context_report_swap)(render);
+            // This frame: into a pixel buffer, not waited for.
+            let size = w as isize * h as isize * 4;
+            let i = self.next;
+            self.next = 1 - i;
+            (self.BindFramebuffer)(GL_FRAMEBUFFER, self.fbo);
+            (self.BindBuffer)(GL_PIXEL_PACK_BUFFER, self.pbos[i]);
+            (self.BufferData)(GL_PIXEL_PACK_BUFFER, size, std::ptr::null(), GL_STREAM_READ);
+            (self.PixelStorei)(GL_PACK_ALIGNMENT, 4);
+            (self.ReadPixels)(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null_mut());
+            let fence = (self.FenceSync)(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            // The one before: done by now (a frame's time later), copied out.
+            let before = self.pending.replace((i, fence, w, h));
+            (self.BindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+            let (j, prev_fence, pw, ph) = before?;
+            let waited = (self.ClientWaitSync)(prev_fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100_000_000);
+            (self.DeleteSync)(prev_fence);
+            if waited == GL_TIMEOUT_EXPIRED || waited == GL_WAIT_FAILED {
+                return None;
+            }
+            let psize = pw as usize * ph as usize * 4;
+            (self.BindBuffer)(GL_PIXEL_PACK_BUFFER, self.pbos[j]);
+            let ptr = (self.MapBufferRange)(GL_PIXEL_PACK_BUFFER, 0, psize as isize, GL_MAP_READ_BIT);
+            if ptr.is_null() {
+                (self.BindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+                return None;
+            }
+            buf.clear();
+            buf.extend_from_slice(std::slice::from_raw_parts(ptr as *const u8, psize));
+            (self.UnmapBuffer)(GL_PIXEL_PACK_BUFFER);
+            (self.BindBuffer)(GL_PIXEL_PACK_BUFFER, 0);
+            Some((pw, ph))
+        }
+    }
+}
+
+impl Drop for GpuOut {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some((_, fence, _, _)) = self.pending.take() {
+                (self.DeleteSync)(fence);
+            }
+            if self.pbos[0] != 0 {
+                (self.DeleteBuffers)(2, self.pbos.as_ptr());
+            }
+            if self.fbo != 0 {
+                (self.DeleteFramebuffers)(1, &self.fbo);
+                (self.DeleteTextures)(1, &self.tex);
+            }
+        }
+    }
+}
+
+thread_local! {
+    // Each player's page: its context and the function told of a new frame (onframe).
+    static CALLBACKS: RefCell<HashMap<i32, (V8Context, V8Value)>> = RefCell::new(HashMap::new());
+}
+
+wrap_task! {
+    struct FrameTask {
+        id: i32,
+    }
+
+    impl Task {
+        // (On the page's thread.)
+        fn execute(&self) {
+            let found = PLAYERS.with(|p| p.borrow().get(&self.id).map(|pl| pl.shared.clone()));
+            let Some(shared) = found else { return };
+            shared.inner.lock().unwrap().posted = false;
+            let Some((context, callback)) = CALLBACKS.with(|c| c.borrow().get(&self.id).cloned()) else { return };
+            if context.is_valid() == 1 {
+                let mut ctx = context.clone();
+                callback.execute_function_with_context(Some(&mut ctx), None, None);
             }
         }
     }
@@ -137,10 +537,6 @@ thread_local! {
     static NEXT: RefCell<i32> = const { RefCell::new(1) };
 }
 
-unsafe extern "C" fn on_update(flag: *mut c_void) {
-    let flag = unsafe { &*(flag as *const Arc<AtomicBool>) };
-    flag.store(true, Ordering::Release);
-}
 
 fn cstr(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
@@ -160,7 +556,7 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
         // (Nothing of the user's mpv: no config, scripts, yt-dlp; the network's protocols only.)
         for (k, v) in [
             ("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("osc", "no"), ("terminal", "no"), ("msg-level", "all=no"),
-            ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("vo", "libmpv"), ("hwdec", "auto-copy"), ("keep-open", "yes"),
+            ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("vo", "libmpv"), ("keep-open", "yes"),
             ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
             ("demuxer-lavf-o", "protocol_whitelist=[http,https,tls,tcp,crypto,hls,httpproxy]"), ("load-unsafe-playlists", "no"), // (an HLS playlist's segments: references it follows, by these protocols only)
         ] {
@@ -168,6 +564,11 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
         }
         if !agent.is_empty() {
             opt("user-agent", agent);
+        }
+        // SALIR_MPV_LOG=path: mpv's log there (its messages, verbose).
+        if let Ok(path) = std::env::var("SALIR_MPV_LOG") {
+            opt("log-file", &path);
+            opt("msg-level", "all=v");
         }
         // SALIR_MPV_AO=null: no sound (tests).
         if let Ok(ao) = std::env::var("SALIR_MPV_AO") {
@@ -180,24 +581,18 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
             (l.terminate_destroy)(mpv);
             return None;
         }
-        let sw = c"sw";
-        let mut params = [RenderParam { kind: PARAM_API_TYPE, data: sw.as_ptr() as *mut c_void }, RenderParam { kind: 0, data: std::ptr::null_mut() }];
-        let mut render = std::ptr::null_mut();
-        if (l.render_context_create)(&mut render, mpv, params.as_mut_ptr()) < 0 {
-            (l.terminate_destroy)(mpv);
-            return None;
-        }
-        let update = Box::new(Arc::new(AtomicBool::new(false)));
-        (l.render_context_set_update_callback)(render, Some(on_update), &*update as *const Arc<AtomicBool> as *mut c_void);
-        let args = [cstr("loadfile"), cstr(url)];
-        let ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
-        (l.command)(mpv, ptrs.as_ptr());
+        let shared = Arc::new(Shared { inner: Mutex::new(Inner { max: (1920, 1080), ..Default::default() }), wake: Condvar::new() });
+        let thread = {
+            let (h, shared, url) = (Handles(mpv), shared.clone(), cstr(url));
+            let id = NEXT.with(|n| *n.borrow());
+            std::thread::Builder::new().name("salir-mpv-render".into()).spawn(move || render_thread(id, h, shared, url)).ok()
+        };
         let id = NEXT.with(|n| {
             let id = *n.borrow();
             *n.borrow_mut() += 1;
             id
         });
-        PLAYERS.with(|p| p.borrow_mut().insert(id, Player { mpv, render, update, buffer: vec![], loaded: false, error: None }));
+        PLAYERS.with(|p| p.borrow_mut().insert(id, Player { mpv, shared, thread, loaded: false, error: None }));
         trace!("mpv video {id}: {url}");
         Some(id)
     }
@@ -251,64 +646,56 @@ fn state(id: i32) -> String {
     })
 }
 
-// A new frame, if there's one: rendered at the video's size, no bigger than max_w × max_h
-// (the element's on screen), as {w, h, data}.
+// The newest frame, if there's a new one (rendered by its thread at the video's size, no bigger
+// than max_w × max_h: the element's on screen), as {w, h, data}.
 fn frame(id: i32, max_w: i32, max_h: i32) -> Option<V8Value> {
-    let l = lib()?;
     PLAYERS.with(|p| {
-        let mut p = p.borrow_mut();
-        let pl = p.get_mut(&id)?;
-        if !pl.update.swap(false, Ordering::AcqRel) {
-            return None;
+        let p = p.borrow();
+        let pl = p.get(&id)?;
+        let (mut data, w, h) = {
+            let mut i = pl.shared.inner.lock().unwrap();
+            i.max = (max_w, max_h);
+            if let Some(at) = i.ready_at.take() {
+                i.max_wait_us = i.max_wait_us.max(at.elapsed().as_micros() as u64);
+            }
+            i.latest.take()?
+        };
+        let buffer = v8_value_create_array_buffer_with_copy(data.as_mut_ptr(), data.len());
+        {
+            let mut i = pl.shared.inner.lock().unwrap();
+            if i.spare.len() < 3 {
+                i.spare.push(data);
+            }
         }
-        let flags = unsafe { (l.render_context_update)(pl.render) };
-        if flags & UPDATE_FRAME == 0 {
-            return None;
-        }
-        let vw: i32 = get(l, pl.mpv, "dwidth")?.parse().ok()?;
-        let vh: i32 = get(l, pl.mpv, "dheight")?.parse().ok()?;
-        if vw <= 0 || vh <= 0 {
-            return None;
-        }
-        let scale = (max_w.max(16) as f64 / vw as f64).min(max_h.max(16) as f64 / vh as f64).min(1.0);
-        let (w, h) = (((vw as f64 * scale) as i32).max(2) & !1, ((vh as f64 * scale) as i32).max(2) & !1);
-        let stride = ((w as usize * 4) + 63) & !63;
-        let need = stride * h as usize + 64;
-        if pl.buffer.len() < need {
-            pl.buffer = vec![0; need];
-        }
-        let base = pl.buffer.as_mut_ptr();
-        let ptr = unsafe { base.add(base.align_offset(64)) };
-        let mut size = [w, h];
-        let mut stride_v = stride;
-        let format = c"rgb0";
-        let mut params = [
-            RenderParam { kind: PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
-            RenderParam { kind: PARAM_SW_FORMAT, data: format.as_ptr() as *mut c_void },
-            RenderParam { kind: PARAM_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-            RenderParam { kind: PARAM_SW_POINTER, data: ptr as *mut c_void },
-            RenderParam { kind: 0, data: std::ptr::null_mut() },
-        ];
-        if unsafe { (l.render_context_render)(pl.render, params.as_mut_ptr()) } < 0 {
-            return None;
-        }
-        // (Tightly packed for VideoFrame: each row's padding left out; the "0" byte mpv leaves as
-        // it was made opaque: Chromium takes an RGBX frame's fourth byte as alpha all the same.)
-        let row = w as usize * 4;
-        let mut packed = Vec::with_capacity(row * h as usize);
-        for y in 0..h as usize {
-            packed.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr.add(y * stride), row) });
-        }
-        for px in packed.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let data = v8_value_create_array_buffer_with_copy(packed.as_mut_ptr(), packed.len())?;
         let obj = v8_value_create_object(None, None)?;
         let attr = V8Propertyattribute::default();
         obj.set_value_bykey(Some(&"w".into()), v8_value_create_int(w).as_mut(), attr);
         obj.set_value_bykey(Some(&"h".into()), v8_value_create_int(h).as_mut(), attr);
-        obj.set_value_bykey(Some(&"data".into()), Some(&mut data.clone()), attr);
+        obj.set_value_bykey(Some(&"data".into()), buffer.clone().as_mut(), attr);
         Some(obj)
+    })
+}
+
+// A player's numbers, for the page's stats overlay: mpv's, and its render thread's.
+fn stats(id: i32) -> String {
+    let Some(l) = lib() else { return "null".into() };
+    PLAYERS.with(|p| {
+        let p = p.borrow();
+        let Some(pl) = p.get(&id) else { return "null".into() };
+        let mut out = serde_json::Map::new();
+        for name in ["video-codec", "audio-codec-name", "hwdec-current", "video-params/w", "video-params/h", "container-fps", "estimated-vf-fps", "video-bitrate", "audio-bitrate", "frame-drop-count", "decoder-frame-drop-count", "demuxer-cache-duration", "avsync", "video-params/pixelformat", "file-format", "media-title"] {
+            if let Some(v) = get(l, pl.mpv, name) {
+                out.insert(name.to_string(), v.into());
+            }
+        }
+        let mut i = pl.shared.inner.lock().unwrap();
+        out.insert("render_gap_ms".into(), (std::mem::take(&mut i.max_render_gap_us) as f64 / 1000.0).into());
+        out.insert("wait_ms".into(), (std::mem::take(&mut i.max_wait_us) as f64 / 1000.0).into());
+        out.insert("rendered".into(), i.rendered.into());
+        out.insert("gpu".into(), i.gpu.into());
+        out.insert("skipped".into(), i.skipped.into());
+        out.insert("render_ms".into(), (i.render_us as f64 / 1000.0 / i.rendered.max(1) as f64).into());
+        serde_json::Value::Object(out).to_string()
     })
 }
 
@@ -345,6 +732,7 @@ fn set(id: i32, name: &str, value: &str) -> bool {
 }
 
 fn destroy(id: i32) {
+    CALLBACKS.with(|c| c.borrow_mut().remove(&id));
     PLAYERS.with(|p| p.borrow_mut().remove(&id));
 }
 
@@ -360,12 +748,19 @@ wrap_v8_handler! {
             let result = match name.as_str() {
                 "create" => v8_value_create_int(create(&s(0), &s(1), &s(2)).unwrap_or(-1)),
                 "state" => v8_value_create_string(Some(&state(n(0)).as_str().into())),
+                "stats" => v8_value_create_string(Some(&stats(n(0)).as_str().into())),
                 "frame" => frame(n(0), n(1), n(2)).or_else(v8_value_create_null),
                 "command" => {
                     let list: Vec<String> = serde_json::from_str(&s(1)).unwrap_or_default();
                     v8_value_create_bool(command(n(0), &list) as i32)
                 }
                 "set" => v8_value_create_bool(set(n(0), &s(1), &s(2)) as i32),
+                "onframe" => {
+                    if let (Some(ctx), Some(f)) = (v8_context_get_current_context(), args.get(1).and_then(|a| a.clone())) {
+                        CALLBACKS.with(|c| c.borrow_mut().insert(n(0), (ctx, f)));
+                    }
+                    v8_value_create_null()
+                }
                 "note" => {
                     if let Some(frame) = v8_context_get_current_context().and_then(|c| c.frame())
                         && let Some(mut msg) = process_message_create(Some(&NOTE.into()))
@@ -398,7 +793,7 @@ pub fn install(context: &V8Context) {
     }
     let Some(global) = context.global() else { return };
     let Some(obj) = v8_value_create_object(None, None) else { return };
-    for name in ["create", "state", "frame", "command", "set", "note", "destroy"] {
+    for name in ["create", "state", "stats", "frame", "onframe", "command", "set", "note", "destroy"] {
         if let Some(mut f) = v8_value_create_function(Some(&name.into()), Some(&mut MpvFn::new())) {
             obj.set_value_bykey(Some(&name.into()), Some(&mut f), V8Propertyattribute::default());
         }

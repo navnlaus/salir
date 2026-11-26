@@ -188,7 +188,15 @@ wrap_render_process_handler! {
         // A web page's selection asked for (web.rs: copy, cut): its text sent back.
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
-            if CefString::from(&message.name()).to_string() != crate::web::COPY {
+            let name = CefString::from(&message.name()).to_string();
+            if name == crate::mpvvideo::STATS {
+                if let Some(context) = frame.v8_context() {
+                    let (mut retval, mut exception) = (None, None);
+                    context.eval(Some(&"dispatchEvent(new CustomEvent('salir-video-stats'))".into()), Some(&"salir://stats.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                }
+                return 1;
+            }
+            if name != crate::web::COPY {
                 return 0;
             }
             let cut = message.argument_list().is_some_and(|a| a.bool(0) == 1);

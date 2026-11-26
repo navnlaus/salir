@@ -183,6 +183,29 @@
     p.fire("loadstart");
     if (el.autoplay || el.__salirWantsPlay) p.play();
 
+    // A new frame: given to the element as soon as mpv's render thread has it (onframe).
+    const deliver = () => {
+      if (p.gone) return;
+      const t0 = performance.now();
+      const f = mpv.frame(id, p.maxW ?? 1920, p.maxH ?? 1080);
+      if (!f) return;
+      p.fw = f.w;
+      p.fh = f.h;
+      try {
+        writer.write(new VideoFrame(f.data, { format: "RGBX", codedWidth: f.w, codedHeight: f.h, timestamp: Math.round(t0 * 1000), transfer: [f.data] })).catch(() => {});
+      } catch { /* closed */ }
+      const now = performance.now(), m = (p.m ??= { n: 0, cost: 0, maxCost: 0, last: 0, maxGap: 0, since: now });
+      m.n++, (m.cost += now - t0), (m.maxCost = Math.max(m.maxCost, now - t0));
+      if (m.last) (m.maxGap = Math.max(m.maxGap, now - m.last)), now - m.last > 25 && (m.late = (m.late ?? 0) + 1);
+      m.last = now;
+      if (now - m.since > 1000) {
+        // (The stats overlay's: last second's.)
+        p.fps = { fps: m.n / ((now - m.since) / 1000), cost: m.cost / m.n, maxCost: m.maxCost, maxGap: m.maxGap, late: m.late ?? 0 };
+        p.m = null;
+      }
+    };
+    mpv.onframe(id, deliver);
+    // Its state followed, and its size on screen (frames rendered no bigger).
     const tick = () => {
       if (p.gone) return;
       if (!el.isConnected) {
@@ -190,14 +213,10 @@
       } else p.detached = null;
       const r = el.getBoundingClientRect();
       const dpr = devicePixelRatio || 1;
-      const f = mpv.frame(id, Math.round(Math.max(r.width, 160) * dpr), Math.round(Math.max(r.height, 90) * dpr));
-      if (f) {
-        try {
-          writer.write(new VideoFrame(f.data, { format: "RGBX", codedWidth: f.w, codedHeight: f.h, timestamp: Math.round(performance.now() * 1000) })).catch(() => {});
-        } catch { /* closed */ }
-      }
+      p.maxW = Math.round(Math.max(r.width, 160) * dpr);
+      p.maxH = Math.round(Math.max(r.height, 90) * dpr);
       if (performance.now() - p.lastState > 100) update(p);
-      requestAnimationFrame(tick);
+    requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
     // (A hidden tab gets no animation frames: its state still followed, slower.)
@@ -275,6 +294,69 @@
     const p = at(e.composedPath?.() ?? []) ?? at(document.elementsFromPoint(e.clientX, e.clientY));
     if (p) mpv.note(p.url);
   }, true);
+
+  // ---------------------------------------------------------------- stats
+
+  // The video last right-clicked (any: mpv's or Chromium's own), for "Video stats" (salir: the
+  // "salir-video-stats" event): its numbers over its top left corner, every half second.
+  let lastVideo = null;
+  addEventListener("contextmenu", (e) => {
+    const isVideo = (n) => n instanceof HTMLVideoElement;
+    lastVideo = (e.composedPath?.() ?? []).find(isVideo) ?? document.elementsFromPoint(e.clientX, e.clientY).find(isVideo) ?? lastVideo;
+  }, true);
+  const overlays = new Map(); // video -> {host, box, timer}
+  addEventListener("salir-video-stats", () => {
+    const v = lastVideo ?? document.querySelector("video");
+    if (!v) return;
+    const shown = overlays.get(v);
+    if (shown) {
+      clearInterval(shown.timer);
+      shown.host.remove();
+      return void overlays.delete(v);
+    }
+    const host = document.createElement("div");
+    const root = host.attachShadow({ mode: "closed" });
+    root.innerHTML = `<style>:host{all:initial}div{position:fixed;z-index:2147483647;pointer-events:none;padding:8px 10px;border-radius:6px;background:rgba(10,12,16,.82);color:#e6e7ea;font:11.5px/1.45 ui-monospace,"JetBrains Mono",monospace;white-space:pre;box-shadow:0 4px 18px rgba(0,0,0,.4)}b{color:#7fd18b;font-weight:600}</style><div></div>`;
+    const box = root.querySelector("div");
+    (document.body ?? document.documentElement).append(host);
+    const draw = () => {
+      if (!v.isConnected) return;
+      const r = v.getBoundingClientRect();
+      box.style.left = `${Math.max(4, r.left + 8)}px`;
+      box.style.top = `${Math.max(4, r.top + 8)}px`;
+      const p = players.get(v);
+      const row = (k, val) => `${k.padEnd(10)}${val}\n`;
+      let t = "";
+      if (p) {
+        const st = JSON.parse(mpv.stats(p.id) || "{}");
+        const n = (k) => Number(st[k]);
+        const kb = (bits) => (Number.isFinite(bits) && bits > 0 ? `${Math.round(bits / 1000)} kbit/s` : "–");
+        t += row("Player", `<b>mpv</b> (${st.gpu ? "OpenGL" : "CPU"} renderer)`);
+        t += row("Video", `${st["video-codec"] ?? "?"}  ${st["video-params/w"] ?? "?"}×${st["video-params/h"] ?? "?"}  ${st["video-params/pixelformat"] ?? ""}`);
+        t += row("Shown", `${v.clientWidth}×${v.clientHeight} on the page, rendered at ${p.fw ?? "–"}×${p.fh ?? "–"}`);
+        t += row("Decoder", st["hwdec-current"] && st["hwdec-current"] !== "no" ? `hardware (${st["hwdec-current"]})` : "software");
+        t += row("FPS", `${p.fps ? p.fps.fps.toFixed(1) : "–"} shown, ${Number.isFinite(n("estimated-vf-fps")) ? n("estimated-vf-fps").toFixed(1) : "–"} decoded, ${st["container-fps"] ? Number(st["container-fps"]).toFixed(2) : "–"} the video's`);
+        t += row("Dropped", `${st["frame-drop-count"] ?? 0} by mpv, ${st["decoder-frame-drop-count"] ?? 0} by the decoder, ${st.skipped ?? 0} not shown in time`);
+        t += row("Smooth", p.fps ? `${p.fps.late} frames late in the last second (over a refresh), longest gap ${p.fps.maxGap.toFixed(0)} ms` : "–");
+        t += row("Page", `${p.fps ? p.fps.cost.toFixed(1) : "–"} ms a frame (max ${p.fps ? p.fps.maxCost.toFixed(1) : "–"}), the render thread's gaps up to ${Number(st.render_gap_ms || 0).toFixed(0)} ms`);
+        t += row("Bitrate", `video ${kb(n("video-bitrate"))}, audio ${st["audio-codec-name"] ?? "?"} ${kb(n("audio-bitrate"))}`);
+        t += row("Buffer", `${Number.isFinite(n("demuxer-cache-duration")) ? n("demuxer-cache-duration").toFixed(1) : "–"} s ahead, A/V ${Number.isFinite(n("avsync")) ? (n("avsync") * 1000).toFixed(0) : "–"} ms`);
+        t += row("Source", `${st["file-format"] ?? "?"}  ${new URL(p.url).host}`);
+      } else {
+        const q = v.getVideoPlaybackQuality?.() ?? {};
+        t += row("Player", "<b>Chromium</b>");
+        t += row("Video", `${v.videoWidth}×${v.videoHeight}, shown ${v.clientWidth}×${v.clientHeight}`);
+        t += row("Frames", `${q.totalVideoFrames ?? "–"} shown, ${q.droppedVideoFrames ?? 0} dropped`);
+        const b = v.buffered;
+        t += row("Buffer", `${b.length ? (b.end(b.length - 1) - v.currentTime).toFixed(1) : "0"} s ahead`);
+        t += row("Source", (v.currentSrc || "").slice(0, 60));
+      }
+      t += row("Time", `${v.currentTime.toFixed(1)} / ${Number.isFinite(v.duration) ? v.duration.toFixed(1) : "live"} s${v.paused ? " (paused)" : ""}`);
+      box.innerHTML = t.trimEnd();
+    };
+    draw();
+    overlays.set(v, { host, timer: setInterval(draw, 500) });
+  });
 
   addEventListener("pagehide", () => {
     for (const p of live) release(p);
