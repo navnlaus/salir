@@ -1,8 +1,8 @@
 //! Video Chromium can't play (H.264, AAC, HEVC: CEF's builds have no such codecs) played by
 //! mpv, into the page's own <video> (its controls, captions, CSS all the site's still): in a
 //! web view's page process, libmpv (loaded when first needed) decodes and renders each frame
-//! into memory (its software renderer: "rgb0"; the decoding on the GPU, NVDEC's, VA-API's, where
-//! there's one; OpenGL's renderer with SALIR_MPV_GPU=1: see GpuOut), and video.js (run in the page before its own
+//! into memory (decoded on the GPU, NVDEC's, VA-API's, where there's one; rendered by OpenGL,
+//! read back: see GpuOut; its software renderer, "rgb0", with SALIR_MPV_GPU=0), and video.js (run in the page before its own
 //! scripts) gives the frames to the element through a generated video track
 //! (MediaStreamTrackGenerator), mpv playing the sound, and makes the element behave as if
 //! Chromium played it (play, pause, currentTime, duration, its events: mpv's).
@@ -41,6 +41,7 @@ struct Lib {
     render_context_render: unsafe extern "C" fn(*mut c_void, *mut RenderParam) -> c_int,
     render_context_free: unsafe extern "C" fn(*mut c_void),
     render_context_report_swap: unsafe extern "C" fn(*mut c_void),
+    render_context_get_info: unsafe extern "C" fn(*mut c_void, RenderParam) -> c_int,
 }
 
 #[repr(C)]
@@ -68,6 +69,15 @@ const PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const PARAM_OPENGL_FBO: c_int = 3;
 const PARAM_FLIP_Y: c_int = 4;
 const PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const PARAM_NEXT_FRAME_INFO: c_int = 11;
+const FRAME_INFO_REPEAT: u64 = 1 << 2;
+
+#[repr(C)]
+#[derive(Default)]
+struct FrameInfo {
+    flags: u64,
+    target_time: i64,
+}
 // The page's refreshes stop coming this long (a hidden tab): mpv's own clock again.
 const TICK_LAPSE: std::time::Duration = std::time::Duration::from_millis(150);
 
@@ -97,6 +107,13 @@ const UPDATE_FRAME: u64 = 1;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
 const END_FILE_ERROR: c_int = 4;
+
+// Rendering paced by the page's refreshes (mpv's display sync: SALIR_MPV_SYNC=display), or (else) by
+// mpv's own clock, the sound's: each frame rendered as it's due, the page showing the newest at each
+// refresh.
+fn display_sync() -> bool {
+    std::env::var("SALIR_MPV_SYNC").as_deref() == Ok("display")
+}
 
 fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
@@ -130,6 +147,7 @@ fn lib() -> Option<&'static Lib> {
             render_context_render: sym!("mpv_render_context_render"),
             render_context_free: sym!("mpv_render_context_free"),
             render_context_report_swap: sym!("mpv_render_context_report_swap"),
+            render_context_get_info: sym!("mpv_render_context_get_info"),
         })
     })
     .as_ref()
@@ -159,6 +177,7 @@ struct Inner {
     rendered: u64,
     render_us: u64, // the render thread's time, all frames
     skipped: u64, // frames rendered and replaced before the page took them
+    repeats: u64, // refreshes mpv repeated a frame at (display sync), not rendered again
     gpu: bool, // rendered on the GPU
     ready_at: Option<std::time::Instant>, // when the newest frame was ready
     last_ready: Option<std::time::Instant>,
@@ -242,6 +261,7 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
         render
     };
     let mut gpu = gpu.filter(|_| shared.inner.lock().unwrap().gpu);
+    let mut tiny = Vec::new(); // (a repeated frame's render: 16×16, thrown away)
     loop {
         // Driven by the page's screen refreshes while they come (mpv's display sync: each refresh,
         // the frame for it, as mpv's own window has it, never two at one refresh, none missed); else
@@ -249,7 +269,7 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
         let (max, driven) = {
             let mut i = shared.inner.lock().unwrap();
             loop {
-                let driven = i.last_tick.is_some_and(|t| t.elapsed() < TICK_LAPSE);
+                let driven = display_sync() && i.last_tick.is_some_and(|t| t.elapsed() < TICK_LAPSE);
                 if i.quit || i.tick || (!driven && i.dirty) {
                     break;
                 }
@@ -258,7 +278,7 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
             if i.quit {
                 break;
             }
-            let driven = std::mem::take(&mut i.tick);
+            let driven = std::mem::take(&mut i.tick) && display_sync();
             i.dirty = false;
             (i.max, driven)
         };
@@ -267,6 +287,23 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
             if driven {
                 unsafe { (l.render_context_report_swap)(render) };
             }
+            continue;
+        }
+        // The same frame again (display sync, at another refresh): mpv's to render (its timing), but
+        // tiny, and the page's picture left as it is (not the whole frame converted and copied again).
+        let mut info = FrameInfo::default();
+        unsafe { (l.render_context_get_info)(render, RenderParam { kind: PARAM_NEXT_FRAME_INFO, data: &mut info as *mut FrameInfo as *mut c_void }) };
+        if driven && gpu.is_some() && info.flags & FRAME_INFO_REPEAT != 0 {
+            let mut scratch = std::mem::take(&mut tiny);
+            match &mut gpu {
+                Some(g) => g.repeat(l, render),
+                None => {
+                    render_sw(l, render, 16, 16, 64, false, &mut scratch);
+                }
+            }
+            tiny = scratch;
+            unsafe { (l.render_context_report_swap)(render) };
+            shared.inner.lock().unwrap().repeats += 1;
             continue;
         }
         let size = || -> Option<(i32, i32)> { Some((get(l, mpv, "dwidth")?.parse().ok()?, get(l, mpv, "dheight")?.parse().ok()?)) };
@@ -395,11 +432,10 @@ const GL_WAIT_FAILED: u32 = 0x911D;
 
 impl GpuOut {
     fn new() -> Option<GpuOut> {
-        // Only with SALIR_MPV_GPU=1. (Measured, 1080p60 shown at 720p, on a GTX 1080 Ti: frames
-        // decoded by NVDEC either way; converted and scaled by OpenGL here, 6 % of a core, but a
-        // frame 2 or 3 refreshes late 1 to 6 times a second, the GPU taken in turns with Chromium's
-        // own process; by the CPU, 10 % of a core, and none late. The CPU's, then.)
-        if std::env::var("SALIR_MPV_GPU").as_deref() != Ok("1") {
+        // (SALIR_MPV_GPU=0: mpv's software renderer, to compare. The GPU's is smooth since the page's
+        // thread stopped waiting on mpv and pages run at their screen's rate: seen so on the user's
+        // 100 Hz screen; it was the CPU's while the page missed refreshes.)
+        if std::env::var("SALIR_MPV_GPU").as_deref() == Ok("0") {
             return None;
         }
         let gl = crate::gl::Gl::new("").map_err(|e| trace!("mpv video: no GPU context ({e})")).ok()?;
@@ -508,6 +544,23 @@ impl GpuOut {
     }
 }
 
+impl GpuOut {
+    // A repeated frame: rendered (mpv's timing) into the framebuffer it has, not read back.
+    fn repeat(&mut self, l: &Lib, render: *mut c_void) {
+        if self.fbo == 0 {
+            return;
+        }
+        let mut fbo = GlFbo { fbo: self.fbo as c_int, w: self.size.0, h: self.size.1, internal_format: GL_RGBA8 };
+        let mut block: c_int = 0;
+        let mut params = [
+            RenderParam { kind: PARAM_OPENGL_FBO, data: &mut fbo as *mut GlFbo as *mut c_void },
+            RenderParam { kind: PARAM_BLOCK_FOR_TARGET_TIME, data: &mut block as *mut c_int as *mut c_void },
+            RenderParam { kind: 0, data: std::ptr::null_mut() },
+        ];
+        unsafe { (l.render_context_render)(render, params.as_mut_ptr()) };
+    }
+}
+
 impl Drop for GpuOut {
     fn drop(&mut self) {
         unsafe {
@@ -555,7 +608,7 @@ fn state_thread(mpv: Handles, shared: Arc<Shared>) {
             }
         }
         let mut out = serde_json::Map::new();
-        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle"] {
+        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle", "seekable"] {
             if let Some(v) = get(l, mpv, name) {
                 out.insert(name.to_string(), serde_json::Value::String(v));
             }
@@ -581,6 +634,7 @@ fn state_thread(mpv: Handles, shared: Arc<Shared>) {
             out.insert("rendered".into(), i.rendered.into());
             out.insert("gpu".into(), i.gpu.into());
             out.insert("skipped".into(), i.skipped.into());
+            out.insert("repeats".into(), i.repeats.into());
             out.insert("render_ms".into(), (i.render_us as f64 / 1000.0 / i.rendered.max(1) as f64).into());
             out.insert("render_gap_ms".into(), (std::mem::take(&mut i.max_render_gap_us) as f64 / 1000.0).into());
             out.insert("wait_ms".into(), (std::mem::take(&mut i.max_wait_us) as f64 / 1000.0).into());
@@ -639,7 +693,7 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
         for (k, v) in [
             ("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("osc", "no"), ("terminal", "no"), ("msg-level", "all=no"),
             ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("vo", "libmpv"), ("keep-open", "yes"),
-            ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("video-sync", "display-resample"), ("display-fps-override", "60"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
+            ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("display-fps-override", "60"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
             ("demuxer-lavf-o", "protocol_whitelist=[http,https,tls,tcp,crypto,hls,httpproxy]"), ("load-unsafe-playlists", "no"), // (an HLS playlist's segments: references it follows, by these protocols only)
         ] {
             opt(k, v);
@@ -658,6 +712,9 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
         }
         if !referrer.is_empty() {
             opt("referrer", referrer);
+        }
+        if display_sync() {
+            opt("video-sync", "display-resample");
         }
         if (l.initialize)(mpv) < 0 {
             (l.terminate_destroy)(mpv);

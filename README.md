@@ -133,11 +133,13 @@ builds have no such codecs) played by libmpv in the page's process, into the pag
 through a generated video track, mpv playing the sound, the element answering as Chromium's
 would (play, pause, currentTime, its events), so the site's player, controls and CSS work
 as ever; any `<video>`, whenever it comes. Decoded on the GPU (NVDEC, VA-API, Vulkan: mpv's
-choice), each frame converted and scaled to the element's size on a thread of its own, paced by
-the page's screen refreshes (mpv's display sync: the frame for each refresh, a 60 fps video even
-on 100 Hz); mpv's state read on a thread of its own too (the page's never waits on mpv). (OpenGL's
-renderer instead with `SALIR_MPV_GPU=1`: measured less smooth, the GPU taken in turns with
-Chromium's process.) Off-screen pages (composited windows', web views') run at their screen's
+choice), each frame converted and scaled to the element's size on the GPU (OpenGL), on a thread
+of its own, as mpv's clock (the sound's) has it due, the page showing the newest at each screen
+refresh; mpv told the screen's rate (the page's usual time between refreshes: not slowed by a busy
+page's missed ones). mpv's state read on a thread of its own too (the page's never waits on mpv).
+A live stream's as browsers have it: its duration Infinity (Twitch's player paused one that
+had an end). `SALIR_MPV_GPU=0`: mpv's software renderer; `SALIR_MPV_SYNC=display`: paced by the
+page's refreshes instead (mpv's display sync), to compare. Off-screen pages (composited windows', web views') run at their screen's
 refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:
 the last right-clicked video's numbers over it (fps, drops, late frames, decoder, bitrate,
 buffer). Not yet: video a site's script feeds in pieces (Media Source Extensions; but Twitch's

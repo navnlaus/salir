@@ -89,7 +89,7 @@
     const writer = gen.writable.getWriter();
     const p = {
       id, url, el, time: 0, duration: NaN, paused: true, ended: false, volume: el.volume, muted: el.muted, rate: 1,
-      w: 0, h: 0, ready: 0, seeking: false, cached: 0, firing: false, gone: false, waiting: false, lastTime: -1, lastState: 0,
+      w: 0, h: 0, ready: 0, seeking: false, cacheEnd: 0, firing: false, gone: false, waiting: false, lastTime: -1, lastState: 0,
       fire(type) {
         p.firing = true;
         try {
@@ -149,8 +149,8 @@
     def("error", () => p.error ?? null);
     def("videoWidth", () => p.w);
     def("videoHeight", () => p.h);
-    def("buffered", () => ranges(p.cached > 0 ? [[0, Math.min(p.duration || Infinity, p.time + p.cached)]] : []));
-    def("seekable", () => ranges(Number.isFinite(p.duration) ? [[0, p.duration]] : []));
+    def("buffered", () => ranges(p.cacheEnd > 0 ? [[0, Math.min(p.duration || Infinity, Math.max(p.time, p.cacheEnd))]] : []));
+    def("seekable", () => ranges(Number.isFinite(p.duration) ? [[0, p.duration]] : p.live && p.cacheEnd > 0 ? [[0, p.cacheEnd]] : []));
     def("played", () => ranges(p.time > 0 ? [[0, p.time]] : []));
     def("volume", () => p.volume, (v) => {
       p.volume = Math.min(1, Math.max(0, Number(v)));
@@ -203,23 +203,31 @@
       return true;
     };
     // The screen's refreshes: how often (mpv told, for its display sync; the sound delayed the
-    // pipeline's 1.5 refreshes), and those that repeated a frame (the stats overlay's).
+    // pipeline's 1.5 refreshes), and those that repeated a frame (the stats overlay's). The screen's
+    // rate from the usual time between them (their median), not their average: a page busy
+    // (Twitch's, loading) misses refreshes, and mpv told a slower screen drops frames to fit it.
     const vsync = (now, fresh) => {
-      const v = (p.v ??= { ticks: 0, repeats: 0, since: now, last: 0, intervals: 0 });
-      if (v.last) v.intervals += now - v.last, v.ticks++;
+      const v = (p.v ??= { ticks: 0, repeats: 0, since: now, last: 0, intervals: 0, gaps: [] });
+      if (v.last) v.intervals += now - v.last, v.ticks++, v.gaps.push(now - v.last);
       v.last = now;
       if (!fresh && !p.paused && !p.seeking && p.ready >= 4) v.repeats++;
       if (now - v.since >= 1000 && v.ticks) {
-        const hz = 1000 / (v.intervals / v.ticks);
-        if (!p.hz || Math.abs(hz - p.hz) > 0.5) {
+        const gaps = v.gaps.sort((a, b) => a - b), page = 1000 / (v.intervals / v.ticks);
+        const hz = 1000 / gaps[gaps.length >> 1];
+        // (The sound delayed as much as the picture: the page's 1.5 refreshes; and a video frame more
+        // where it's rendered on the GPU, read back a frame late.)
+        const st = JSON.parse(mpv.stats(id) || "{}");
+        const delay = 1.5 / hz + (st.gpu && Number(st["container-fps"]) > 1 ? 1 / Number(st["container-fps"]) : 0);
+        if (!p.hz || Math.abs(hz - p.hz) > 0.5 || Math.abs(delay - (p.delay ?? 0)) > 0.002) {
           p.hz = hz;
+          p.delay = delay;
           mpv.set(id, "display-fps-override", hz.toFixed(3));
-          mpv.set(id, "audio-delay", (1.5 / hz).toFixed(4));
+          mpv.set(id, "audio-delay", delay.toFixed(4));
         }
         const m = p.m;
-        p.fps = { fps: m ? m.n / ((now - m.since) / 1000) : 0, cost: m ? m.cost / Math.max(1, m.n) : 0, maxCost: m?.maxCost ?? 0, maxGap: m?.maxGap ?? 0, hz, repeats: v.repeats };
+        p.fps = { fps: m ? m.n / ((now - m.since) / 1000) : 0, cost: m ? m.cost / Math.max(1, m.n) : 0, maxCost: m?.maxCost ?? 0, maxGap: m?.maxGap ?? 0, hz, page, repeats: v.repeats };
         p.m = null;
-        p.v = { ticks: 0, repeats: 0, since: now, last: now, intervals: 0 };
+        p.v = { ticks: 0, repeats: 0, since: now, last: now, intervals: 0, gaps: [] };
       }
       mpv.vsync(id);
     };
@@ -251,9 +259,11 @@
       p.error = { code: 4, message: s.error, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 };
       return p.fire("error");
     }
-    const duration = num(s.duration), w = num(s.dwidth), h = num(s.dheight);
+    // (A live stream, as browsers have it: no end, Infinity; mpv's duration is what it's had so far.)
+    const live = s.seekable === "no";
+    const duration = live ? Infinity : num(s.duration), w = num(s.dwidth), h = num(s.dheight);
     if (s.loaded && p.ready === 0 && (Number.isFinite(duration) || w > 0)) {
-      p.duration = Number.isFinite(duration) ? duration : Infinity;
+      p.duration = Number.isFinite(duration) || live ? duration : Infinity;
       p.w = w || 0;
       p.h = h || 0;
       p.ready = 1;
@@ -267,9 +277,10 @@
       p.fire("canplaythrough");
       if (!p.paused) p.fire("playing");
     }
-    if (Number.isFinite(duration) && duration !== p.duration) p.duration = duration, p.fire("durationchange");
+    if ((Number.isFinite(duration) || live) && duration !== p.duration) p.duration = duration, p.fire("durationchange");
+    p.live = live;
     if (w > 0 && (w !== p.w || h !== p.h)) p.w = w, p.h = h, p.fire("resize");
-    p.cached = num(s["demuxer-cache-time"]) || 0;
+    p.cacheEnd = num(s["demuxer-cache-time"]) || 0; // (where what's buffered ends: a time, not a length)
     const t = num(s["time-pos"]);
     if (Number.isFinite(t) && !p.seeking) p.time = t;
     if (p.seeking && s.seeking !== "yes" && Number.isFinite(t)) {
@@ -357,7 +368,7 @@
         t += row("FPS", `${p.fps ? p.fps.fps.toFixed(1) : "–"} shown, ${Number.isFinite(n("estimated-vf-fps")) ? n("estimated-vf-fps").toFixed(1) : "–"} decoded, ${st["container-fps"] ? Number(st["container-fps"]).toFixed(2) : "–"} the video's`);
         t += row("Dropped", `${st["frame-drop-count"] ?? 0} by mpv, ${st["decoder-frame-drop-count"] ?? 0} by the decoder, ${st.skipped ?? 0} not shown in time`);
         const cf = Number(st["container-fps"]) || 0;
-        const expected = p.fps && cf ? Math.max(0, Math.round(p.fps.hz - cf * (Number(st.speed) || 1))) : 0;
+        const expected = p.fps && cf ? Math.max(0, Math.round(p.fps.page - cf * (Number(st.speed) || 1))) : 0;
         t += row("Smooth", p.fps ? `${p.fps.repeats} refreshes repeated a frame in the last second (${expected} expected: ${cf ? cf.toFixed(2) : "?"} fps on ${p.fps.hz.toFixed(1)} Hz), ${st.skipped ?? 0} frames never shown` : "–");
         t += row("Page", `${p.fps ? p.fps.cost.toFixed(1) : "–"} ms a frame (max ${p.fps ? p.fps.maxCost.toFixed(1) : "–"}), the render thread's gaps up to ${Number(st.render_gap_ms || 0).toFixed(0)} ms`);
         t += row("Bitrate", `video ${kb(n("video-bitrate"))}, audio ${st["audio-codec-name"] ?? "?"} ${kb(n("audio-bitrate"))}`);
