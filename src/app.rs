@@ -292,7 +292,9 @@ impl App {
             };
             let scale = window.scale_factor();
             let logical = size.to_logical::<f64>(scale);
-            let shared = Shared { state: Rc::new(RefCell::new(PageState { size: (logical.width as i32, logical.height as i32), scale: scale as f32, ..Default::default() })), gpu: self.gpu.clone() };
+            // (Its page's frames a second: its screen's refresh rate.)
+            let frame_rate = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60, |mhz| ((mhz as f64) / 1000.0).round() as i32);
+            let shared = Shared { state: Rc::new(RefCell::new(PageState { size: (logical.width as i32, logical.height as i32), scale: scale as f32, frame_rate, ..Default::default() })), gpu: self.gpu.clone() };
             let page = Page::open(&shared, &options.url, None, 0, options.files);
             (Some(surface), shared, page)
         };
@@ -627,7 +629,8 @@ impl App {
                     (Page::adopted(&shared), shared)
                 }
                 None => {
-                    let state = browser::PageState { size: (1, 1), scale, web: Some(Default::default()), ..Default::default() };
+                    let frame_rate = w.shared.state.borrow().frame_rate; // (its window's screen's)
+                    let state = browser::PageState { size: (1, 1), scale, frame_rate, web: Some(Default::default()), ..Default::default() };
                     let shared = Shared { state: Rc::new(RefCell::new(state)), gpu: self.gpu.clone() };
                     let context = crate::web::context(opt("profile").unwrap_or("default"));
                     let page = Page::open_web(&shared, opt("url").unwrap_or("about:blank"), context).ok_or("no page")?;
@@ -1220,6 +1223,18 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CloseRequested => close(w),
             WindowEvent::Resized(size) => {
                 trace!("window {} resized: {}×{} px", w.id, size.width, size.height);
+                // Its pages' frames a second: its screen's refresh rate (known once it's shown, or moved).
+                if let Some(rate) = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|mhz| ((mhz as f64) / 1000.0).round() as i32)
+                    && rate != w.shared.state.borrow().frame_rate
+                {
+                    trace!("window {}: pages at {rate} frames a second (its screen's)", w.id);
+                    page.set_frame_rate(rate);
+                    for e in &w.embeds {
+                        if let Imp::Web { page, .. } = &e.imp {
+                            page.set_frame_rate(rate);
+                        }
+                    }
+                }
                 // Out of fullscreen, not by its page (the window manager's key): the page told.
                 if w.fullscreen && window.fullscreen().is_none() {
                     w.fullscreen = false;

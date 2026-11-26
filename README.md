@@ -133,9 +133,12 @@ builds have no such codecs) played by libmpv in the page's process, into the pag
 through a generated video track, mpv playing the sound, the element answering as Chromium's
 would (play, pause, currentTime, its events), so the site's player, controls and CSS work
 as ever; any `<video>`, whenever it comes. Decoded on the GPU (NVDEC, VA-API, Vulkan: mpv's
-choice), each frame converted and scaled to the element's size on a thread of its own and given
-to the page the moment it's ready (OpenGL's renderer instead with `SALIR_MPV_GPU=1`: measured
-less smooth, the GPU taken in turns with Chromium's process). The app's `{videoStats: true}`:
+choice), each frame converted and scaled to the element's size on a thread of its own, paced by
+the page's screen refreshes (mpv's display sync: the frame for each refresh, a 60 fps video even
+on 100 Hz); mpv's state read on a thread of its own too (the page's never waits on mpv). (OpenGL's
+renderer instead with `SALIR_MPV_GPU=1`: measured less smooth, the GPU taken in turns with
+Chromium's process.) Off-screen pages (composited windows', web views') run at their screen's
+refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:
 the last right-clicked video's numbers over it (fps, drops, late frames, decoder, bitrate,
 buffer). Not yet: video a site's script feeds in pieces (Media Source Extensions; but Twitch's
 and Kick's player, given none, gives its HLS stream), DRM. [src/web.rs](src/web.rs)

@@ -67,6 +67,9 @@ const PARAM_API_TYPE: c_int = 1;
 const PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const PARAM_OPENGL_FBO: c_int = 3;
 const PARAM_FLIP_Y: c_int = 4;
+const PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+// The page's refreshes stop coming this long (a hidden tab): mpv's own clock again.
+const TICK_LAPSE: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[repr(C)]
 struct GlInitParams {
@@ -146,6 +149,8 @@ struct Shared {
 #[derive(Default)]
 struct Inner {
     dirty: bool, // mpv has a new frame for the render thread
+    tick: bool, // the page's screen refreshed (vsync): a frame for it to be rendered
+    last_tick: Option<std::time::Instant>,
     quit: bool,
     max: (i32, i32), // the element's size on screen (pixels): frames no bigger
     latest: Option<(Vec<u8>, i32, i32)>, // the newest frame rendered, not yet taken (RGBX, tight)
@@ -159,6 +164,10 @@ struct Inner {
     last_ready: Option<std::time::Instant>,
     max_render_gap_us: u64, // the longest time between two frames ready (since stats were last read)
     max_wait_us: u64, // the longest a frame waited for the page to take it
+    // mpv's state and stats as the page asks for them, kept by the state thread (the page's thread
+    // never waits on mpv: its lock, held while it works, cost the page refreshes).
+    state_json: String,
+    stats_json: String,
 }
 
 // mpv's handle, given to the render thread (its render context is made and used there).
@@ -169,8 +178,7 @@ struct Player {
     mpv: *mut c_void,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
-    loaded: bool,
-    error: Option<String>,
+    state_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Player {
@@ -178,6 +186,9 @@ impl Drop for Player {
         self.shared.inner.lock().unwrap().quit = true;
         self.shared.wake.notify_all();
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.state_thread.take() {
             let _ = t.join();
         }
         if let Some(l) = lib() {
@@ -231,21 +242,31 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
         render
     };
     let mut gpu = gpu.filter(|_| shared.inner.lock().unwrap().gpu);
-    let mut delayed = false;
     loop {
-        let max = {
+        // Driven by the page's screen refreshes while they come (mpv's display sync: each refresh,
+        // the frame for it, as mpv's own window has it, never two at one refresh, none missed); else
+        // (a hidden tab: no refreshes) by mpv's own clock, as each frame's due.
+        let (max, driven) = {
             let mut i = shared.inner.lock().unwrap();
-            while !i.dirty && !i.quit {
-                i = shared.wake.wait(i).unwrap();
+            loop {
+                let driven = i.last_tick.is_some_and(|t| t.elapsed() < TICK_LAPSE);
+                if i.quit || i.tick || (!driven && i.dirty) {
+                    break;
+                }
+                i = shared.wake.wait_timeout(i, TICK_LAPSE).unwrap().0;
             }
             if i.quit {
                 break;
             }
+            let driven = std::mem::take(&mut i.tick);
             i.dirty = false;
-            i.max
+            (i.max, driven)
         };
         let started = std::time::Instant::now();
         if unsafe { (l.render_context_update)(render) } & UPDATE_FRAME == 0 {
+            if driven {
+                unsafe { (l.render_context_report_swap)(render) };
+            }
             continue;
         }
         let size = || -> Option<(i32, i32)> { Some((get(l, mpv, "dwidth")?.parse().ok()?, get(l, mpv, "dheight")?.parse().ok()?)) };
@@ -256,21 +277,16 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
         let stride = w as usize * 4;
         let mut buf = shared.inner.lock().unwrap().spare.pop().unwrap_or_default();
         let shown = match &mut gpu {
-            Some(g) => g.render(l, render, w, h, &mut buf),
-            None => render_sw(l, render, w, h, stride, &mut buf).then_some((w, h)),
+            Some(g) => g.render(l, render, w, h, !driven, &mut buf),
+            None => render_sw(l, render, w, h, stride, !driven, &mut buf).then_some((w, h)),
         };
+        if driven {
+            unsafe { (l.render_context_report_swap)(render) }; // (its refresh: mpv's vsync)
+        }
         let Some((w, h)) = shown else {
             shared.inner.lock().unwrap().spare.push(buf);
             continue;
         };
-        // (Read back a frame late on the GPU: the sound a frame later too, to match.)
-        if gpu.is_some() && !delayed {
-            if let Some(fps) = get(l, mpv, "container-fps").and_then(|f| f.parse::<f64>().ok()).filter(|f| *f > 1.0) {
-                let delay = cstr(&format!("{:.4}", 1.0 / fps));
-                unsafe { (l.set_property_string)(mpv, c"audio-delay".as_ptr(), delay.as_ptr()) };
-                delayed = true;
-            }
-        }
         let mut i = shared.inner.lock().unwrap();
         if let Some((old, _, _)) = i.latest.replace((buf, w, h)) {
             i.skipped += 1;
@@ -298,18 +314,20 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
 }
 
 // mpv's software renderer into `buf` (RGBX, tight, made opaque).
-fn render_sw(l: &Lib, render: *mut c_void, w: i32, h: i32, stride: usize, buf: &mut Vec<u8>) -> bool {
+fn render_sw(l: &Lib, render: *mut c_void, w: i32, h: i32, stride: usize, block: bool, buf: &mut Vec<u8>) -> bool {
     buf.resize(stride * h as usize + 64, 0);
     let off = buf.as_ptr().align_offset(64);
     let ptr = unsafe { buf.as_mut_ptr().add(off) };
     let mut size = [w, h];
     let mut stride_v = stride;
     let format = c"rgb0";
+    let mut block: c_int = block as c_int;
     let mut params = [
         RenderParam { kind: PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
         RenderParam { kind: PARAM_SW_FORMAT, data: format.as_ptr() as *mut c_void },
         RenderParam { kind: PARAM_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
         RenderParam { kind: PARAM_SW_POINTER, data: ptr as *mut c_void },
+        RenderParam { kind: PARAM_BLOCK_FOR_TARGET_TIME, data: &mut block as *mut c_int as *mut c_void },
         RenderParam { kind: 0, data: std::ptr::null_mut() },
     ];
     if unsafe { (l.render_context_render)(render, params.as_mut_ptr()) } < 0 {
@@ -424,7 +442,7 @@ impl GpuOut {
 
     // mpv's frame rendered (by mpv's OpenGL renderer, at w × h), its readback begun; the frame
     // before's collected into `buf` (RGBA, tight, top row first): Some((w, h)), or None (none yet).
-    fn render(&mut self, l: &Lib, render: *mut c_void, w: i32, h: i32, buf: &mut Vec<u8>) -> Option<(i32, i32)> {
+    fn render(&mut self, l: &Lib, render: *mut c_void, w: i32, h: i32, block: bool, buf: &mut Vec<u8>) -> Option<(i32, i32)> {
         unsafe {
             if self.size != (w, h) {
                 if self.fbo != 0 {
@@ -445,16 +463,16 @@ impl GpuOut {
             let mut fbo = GlFbo { fbo: self.fbo as c_int, w, h, internal_format: GL_RGBA8 };
             // (Not flipped: the image's top row is GL's row 0, the first read back.)
             let mut flip: c_int = 0;
+            let mut block: c_int = block as c_int;
             let mut params = [
                 RenderParam { kind: PARAM_OPENGL_FBO, data: &mut fbo as *mut GlFbo as *mut c_void },
                 RenderParam { kind: PARAM_FLIP_Y, data: &mut flip as *mut c_int as *mut c_void },
+                RenderParam { kind: PARAM_BLOCK_FOR_TARGET_TIME, data: &mut block as *mut c_int as *mut c_void },
                 RenderParam { kind: 0, data: std::ptr::null_mut() },
             ];
             if (l.render_context_render)(render, params.as_mut_ptr()) < 0 {
                 return None;
             }
-            // (Each frame's "shown" told: mpv's timing keeps better, measured.)
-            (l.render_context_report_swap)(render);
             // This frame: into a pixel buffer, not waited for.
             let size = w as isize * h as isize * 4;
             let i = self.next;
@@ -503,6 +521,70 @@ impl Drop for GpuOut {
                 (self.DeleteFramebuffers)(1, &self.fbo);
                 (self.DeleteTextures)(1, &self.tex);
             }
+        }
+    }
+}
+
+// A player's state thread: mpv's events (file loaded, failed), its state every 100 ms and its stats
+// every 500 ms, kept for the page.
+fn state_thread(mpv: Handles, shared: Arc<Shared>) {
+    let Some(l) = lib() else { return };
+    let mpv = mpv.0;
+    let (mut loaded, mut error, mut stats_at) = (false, None::<String>, std::time::Instant::now());
+    loop {
+        if shared.inner.lock().unwrap().quit {
+            return;
+        }
+        // (Its events: waited for, 100 ms at most, then its state.)
+        unsafe {
+            let mut wait = 0.1;
+            loop {
+                let e = &*(l.wait_event)(mpv, wait);
+                wait = 0.0;
+                match e.event_id {
+                    0 => break,
+                    EVENT_FILE_LOADED => loaded = true,
+                    EVENT_END_FILE if !e.data.is_null() => {
+                        let end = &*(e.data as *const EndFile);
+                        if end.reason == END_FILE_ERROR {
+                            error = Some(format!("mpv couldn't play it ({})", end.error));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = serde_json::Map::new();
+        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle"] {
+            if let Some(v) = get(l, mpv, name) {
+                out.insert(name.to_string(), serde_json::Value::String(v));
+            }
+        }
+        out.insert("loaded".into(), loaded.into());
+        if let Some(e) = &error {
+            out.insert("error".into(), e.clone().into());
+        }
+        let state = serde_json::Value::Object(out).to_string();
+        let stats = (stats_at.elapsed() >= std::time::Duration::from_millis(500)).then(|| {
+            stats_at = std::time::Instant::now();
+            let mut out = serde_json::Map::new();
+            for name in ["video-codec", "audio-codec-name", "hwdec-current", "video-params/w", "video-params/h", "container-fps", "estimated-vf-fps", "video-bitrate", "audio-bitrate", "frame-drop-count", "decoder-frame-drop-count", "demuxer-cache-duration", "avsync", "video-params/pixelformat", "file-format", "speed", "display-fps", "mistimed-frame-count", "vo-delayed-frame-count"] {
+                if let Some(v) = get(l, mpv, name) {
+                    out.insert(name.to_string(), v.into());
+                }
+            }
+            out
+        });
+        let mut i = shared.inner.lock().unwrap();
+        i.state_json = state;
+        if let Some(mut out) = stats {
+            out.insert("rendered".into(), i.rendered.into());
+            out.insert("gpu".into(), i.gpu.into());
+            out.insert("skipped".into(), i.skipped.into());
+            out.insert("render_ms".into(), (i.render_us as f64 / 1000.0 / i.rendered.max(1) as f64).into());
+            out.insert("render_gap_ms".into(), (std::mem::take(&mut i.max_render_gap_us) as f64 / 1000.0).into());
+            out.insert("wait_ms".into(), (std::mem::take(&mut i.max_wait_us) as f64 / 1000.0).into());
+            i.stats_json = serde_json::Value::Object(out).to_string();
         }
     }
 }
@@ -557,7 +639,7 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
         for (k, v) in [
             ("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("osc", "no"), ("terminal", "no"), ("msg-level", "all=no"),
             ("input-default-bindings", "no"), ("input-vo-keyboard", "no"), ("vo", "libmpv"), ("keep-open", "yes"),
-            ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
+            ("idle", "yes"), ("pause", "yes"), ("audio-client-name", "Browser"), ("video-sync", "display-resample"), ("display-fps-override", "60"), ("cache", "yes"), ("demuxer-max-bytes", "64MiB"),
             ("demuxer-lavf-o", "protocol_whitelist=[http,https,tls,tcp,crypto,hls,httpproxy]"), ("load-unsafe-playlists", "no"), // (an HLS playlist's segments: references it follows, by these protocols only)
         ] {
             opt(k, v);
@@ -592,7 +674,11 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
             *n.borrow_mut() += 1;
             id
         });
-        PLAYERS.with(|p| p.borrow_mut().insert(id, Player { mpv, shared, thread, loaded: false, error: None }));
+        let state_thread = {
+            let (h, shared) = (Handles(mpv), shared.clone());
+            std::thread::Builder::new().name("salir-mpv-state".into()).spawn(move || state_thread(h, shared)).ok()
+        };
+        PLAYERS.with(|p| p.borrow_mut().insert(id, Player { mpv, shared, thread, state_thread }));
         trace!("mpv video {id}: {url}");
         Some(id)
     }
@@ -612,38 +698,7 @@ fn get(l: &Lib, mpv: *mut c_void, name: &str) -> Option<String> {
 
 // What the page's script asks of a player: its state, as JSON.
 fn state(id: i32) -> String {
-    let Some(l) = lib() else { return "null".into() };
-    PLAYERS.with(|p| {
-        let mut p = p.borrow_mut();
-        let Some(pl) = p.get_mut(&id) else { return "null".into() };
-        unsafe {
-            loop {
-                let e = &*(l.wait_event)(pl.mpv, 0.0);
-                match e.event_id {
-                    0 => break,
-                    EVENT_FILE_LOADED => pl.loaded = true,
-                    EVENT_END_FILE if !e.data.is_null() => {
-                        let end = &*(e.data as *const EndFile);
-                        if end.reason == END_FILE_ERROR {
-                            pl.error = Some(format!("mpv couldn't play it ({})", end.error));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut out = serde_json::Map::new();
-        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle"] {
-            if let Some(v) = get(l, pl.mpv, name) {
-                out.insert(name.to_string(), serde_json::Value::String(v));
-            }
-        }
-        out.insert("loaded".into(), pl.loaded.into());
-        if let Some(e) = &pl.error {
-            out.insert("error".into(), e.clone().into());
-        }
-        serde_json::Value::Object(out).to_string()
-    })
+    PLAYERS.with(|p| p.borrow().get(&id).map(|pl| pl.shared.inner.lock().unwrap().state_json.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "null".into()))
 }
 
 // The newest frame, if there's a new one (rendered by its thread at the video's size, no bigger
@@ -676,27 +731,21 @@ fn frame(id: i32, max_w: i32, max_h: i32) -> Option<V8Value> {
     })
 }
 
-// A player's numbers, for the page's stats overlay: mpv's, and its render thread's.
+// A player's numbers, for the page's stats overlay: mpv's, and its render thread's (kept by its state thread).
 fn stats(id: i32) -> String {
-    let Some(l) = lib() else { return "null".into() };
+    PLAYERS.with(|p| p.borrow().get(&id).map(|pl| pl.shared.inner.lock().unwrap().stats_json.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "{}".into()))
+}
+
+// The page's screen refreshed: the render thread renders the frame for it.
+fn vsync(id: i32) {
     PLAYERS.with(|p| {
-        let p = p.borrow();
-        let Some(pl) = p.get(&id) else { return "null".into() };
-        let mut out = serde_json::Map::new();
-        for name in ["video-codec", "audio-codec-name", "hwdec-current", "video-params/w", "video-params/h", "container-fps", "estimated-vf-fps", "video-bitrate", "audio-bitrate", "frame-drop-count", "decoder-frame-drop-count", "demuxer-cache-duration", "avsync", "video-params/pixelformat", "file-format", "media-title"] {
-            if let Some(v) = get(l, pl.mpv, name) {
-                out.insert(name.to_string(), v.into());
-            }
+        if let Some(pl) = p.borrow().get(&id) {
+            let mut i = pl.shared.inner.lock().unwrap();
+            i.tick = true;
+            i.last_tick = Some(std::time::Instant::now());
+            pl.shared.wake.notify_one();
         }
-        let mut i = pl.shared.inner.lock().unwrap();
-        out.insert("render_gap_ms".into(), (std::mem::take(&mut i.max_render_gap_us) as f64 / 1000.0).into());
-        out.insert("wait_ms".into(), (std::mem::take(&mut i.max_wait_us) as f64 / 1000.0).into());
-        out.insert("rendered".into(), i.rendered.into());
-        out.insert("gpu".into(), i.gpu.into());
-        out.insert("skipped".into(), i.skipped.into());
-        out.insert("render_ms".into(), (i.render_us as f64 / 1000.0 / i.rendered.max(1) as f64).into());
-        serde_json::Value::Object(out).to_string()
-    })
+    });
 }
 
 fn command(id: i32, args: &[String]) -> bool {
@@ -721,7 +770,7 @@ fn command(id: i32, args: &[String]) -> bool {
 
 fn set(id: i32, name: &str, value: &str) -> bool {
     let Some(l) = lib() else { return false };
-    if !["pause", "volume", "mute", "speed", "loop-file"].contains(&name) {
+    if !["pause", "volume", "mute", "speed", "loop-file", "display-fps-override", "audio-delay"].contains(&name) {
         return false;
     }
     PLAYERS.with(|p| {
@@ -755,6 +804,10 @@ wrap_v8_handler! {
                     v8_value_create_bool(command(n(0), &list) as i32)
                 }
                 "set" => v8_value_create_bool(set(n(0), &s(1), &s(2)) as i32),
+                "vsync" => {
+                    vsync(n(0));
+                    v8_value_create_null()
+                }
                 "onframe" => {
                     if let (Some(ctx), Some(f)) = (v8_context_get_current_context(), args.get(1).and_then(|a| a.clone())) {
                         CALLBACKS.with(|c| c.borrow_mut().insert(n(0), (ctx, f)));
@@ -793,7 +846,7 @@ pub fn install(context: &V8Context) {
     }
     let Some(global) = context.global() else { return };
     let Some(obj) = v8_value_create_object(None, None) else { return };
-    for name in ["create", "state", "stats", "frame", "onframe", "command", "set", "note", "destroy"] {
+    for name in ["create", "state", "stats", "frame", "vsync", "onframe", "command", "set", "note", "destroy"] {
         if let Some(mut f) = v8_value_create_function(Some(&name.into()), Some(&mut MpvFn::new())) {
             obj.set_value_bykey(Some(&name.into()), Some(&mut f), V8Propertyattribute::default());
         }

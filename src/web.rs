@@ -234,11 +234,11 @@ pub fn close_unadopted() {
 
 /// A page a view opens: off screen too, its own state (its size its opener's till it's shown).
 pub fn popup(opener: &Shared, url: &str, disposition: WindowOpenDisposition) -> Shared {
-    let (size, scale) = {
+    let (size, scale, frame_rate) = {
         let s = opener.state.borrow();
-        (s.size, s.scale)
+        (s.size, s.scale, s.frame_rate)
     };
-    let shared = Shared { state: std::rc::Rc::new(RefCell::new(PageState { size, scale, web: Some(WebState::default()), ..Default::default() })), gpu: opener.gpu.clone() };
+    let shared = Shared { state: std::rc::Rc::new(RefCell::new(PageState { size, scale, frame_rate, web: Some(WebState::default()), ..Default::default() })), gpu: opener.gpu.clone() };
     if let (Some(from), Some(to)) = (&opener.state.borrow().web, &mut shared.state.borrow_mut().web) {
         to.keys = from.keys.clone();
         to.downloads_dir = from.downloads_dir.clone();

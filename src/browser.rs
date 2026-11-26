@@ -306,6 +306,8 @@ pub struct PageState {
     pub web: Option<crate::web::WebState>,
     /// Its browser, once made, where it's made by CEF (a page a web view opened).
     pub(crate) browser: Option<Browser>,
+    /// Frames a second, off screen: its window's screen's refresh rate (60 if unknown).
+    pub frame_rate: i32,
 }
 
 impl PageState {
@@ -535,7 +537,7 @@ wrap_life_span_handler! {
             let shared = crate::web::popup(&self.shared, &url, target_disposition);
             window_info.windowless_rendering_enabled = 1;
             window_info.shared_texture_enabled = shared_textures() as _;
-            settings.windowless_frame_rate = 60;
+            settings.windowless_frame_rate = frame_rate(&self.shared);
             settings.background_color = WEB_BACKGROUND;
             *client = Some(web_client(&shared));
             *extra_info = crate::web::extra_info();
@@ -753,6 +755,14 @@ wrap_client! {
     }
 }
 
+// An off-screen page's frames a second: its window's screen's refresh rate (PageState.frame_rate),
+// not Chromium's 60 at most: a page at 60 on a 100 Hz screen shows video, scrolling, animation
+// unevenly (its frames held 1, 2, 3 refreshes). SALIR_FPS: another, for tests.
+fn frame_rate(shared: &Shared) -> i32 {
+    let rate = std::env::var("SALIR_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| shared.state.borrow().frame_rate);
+    if rate > 0 { rate.min(240) } else { 60 }
+}
+
 /// What's under a web page where it draws nothing (as a browser's: white).
 const WEB_BACKGROUND: u32 = 0xffffffff;
 
@@ -797,7 +807,7 @@ impl Page {
     /// them so; or, `direct`, in a window of its own. `background`: ARGB, under the page.
     pub fn open(shared: &Shared, url: &str, direct: Option<DirectWindow>, background: u32, files: bool) -> Option<Page> {
         let settings = BrowserSettings {
-            windowless_frame_rate: 60,
+            windowless_frame_rate: frame_rate(shared),
             background_color: if direct.is_some() { background } else { 0 }, // (off screen: see-through where the page is, embeds show there)
             ..Default::default()
         };
@@ -827,7 +837,7 @@ impl Page {
             web.start = Some(url.to_string());
         }
         let url = "about:blank";
-        let settings = BrowserSettings { windowless_frame_rate: 60, background_color: WEB_BACKGROUND, ..Default::default() };
+        let settings = BrowserSettings { windowless_frame_rate: frame_rate(shared), background_color: WEB_BACKGROUND, ..Default::default() };
         let window_info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: shared_textures() as _, ..Default::default() };
         let mut extra = crate::web::extra_info();
         let mut context = context;
@@ -845,6 +855,14 @@ impl Page {
     /// Its browser (a web view's, for what the app's page has done to it: web.rs).
     pub fn browser(&self) -> Option<Browser> {
         self.browser.clone().or_else(|| self.view.as_ref()?.browser()).or_else(|| self.shared.state.borrow().browser.clone())
+    }
+
+    /// Its frames a second (off screen): `rate`, its window's screen's refresh rate.
+    pub fn set_frame_rate(&self, rate: i32) {
+        self.shared.state.borrow_mut().frame_rate = rate;
+        if let Some(h) = self.host() {
+            h.set_windowless_frame_rate(rate);
+        }
     }
 
     /// Hidden (not drawn, its timers slowed) or shown again.

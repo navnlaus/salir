@@ -183,12 +183,14 @@
     p.fire("loadstart");
     if (el.autoplay || el.__salirWantsPlay) p.play();
 
-    // A new frame: given to the element as soon as mpv's render thread has it (onframe).
+    // Each screen refresh: the frame mpv rendered for the one before given to the element (a
+    // refresh's pipeline, the same every time: no frame twice at one refresh, none missed), and mpv
+    // told the screen refreshed (its display sync: the frame for this one rendered). True: a frame.
     const deliver = () => {
-      if (p.gone) return;
+      if (p.gone) return false;
       const t0 = performance.now();
       const f = mpv.frame(id, p.maxW ?? 1920, p.maxH ?? 1080);
-      if (!f) return;
+      if (!f) return false;
       p.fw = f.w;
       p.fh = f.h;
       try {
@@ -198,13 +200,29 @@
       m.n++, (m.cost += now - t0), (m.maxCost = Math.max(m.maxCost, now - t0));
       if (m.last) (m.maxGap = Math.max(m.maxGap, now - m.last)), now - m.last > 25 && (m.late = (m.late ?? 0) + 1);
       m.last = now;
-      if (now - m.since > 1000) {
-        // (The stats overlay's: last second's.)
-        p.fps = { fps: m.n / ((now - m.since) / 1000), cost: m.cost / m.n, maxCost: m.maxCost, maxGap: m.maxGap, late: m.late ?? 0 };
-        p.m = null;
-      }
+      return true;
     };
-    mpv.onframe(id, deliver);
+    // The screen's refreshes: how often (mpv told, for its display sync; the sound delayed the
+    // pipeline's 1.5 refreshes), and those that repeated a frame (the stats overlay's).
+    const vsync = (now, fresh) => {
+      const v = (p.v ??= { ticks: 0, repeats: 0, since: now, last: 0, intervals: 0 });
+      if (v.last) v.intervals += now - v.last, v.ticks++;
+      v.last = now;
+      if (!fresh && !p.paused && !p.seeking && p.ready >= 4) v.repeats++;
+      if (now - v.since >= 1000 && v.ticks) {
+        const hz = 1000 / (v.intervals / v.ticks);
+        if (!p.hz || Math.abs(hz - p.hz) > 0.5) {
+          p.hz = hz;
+          mpv.set(id, "display-fps-override", hz.toFixed(3));
+          mpv.set(id, "audio-delay", (1.5 / hz).toFixed(4));
+        }
+        const m = p.m;
+        p.fps = { fps: m ? m.n / ((now - m.since) / 1000) : 0, cost: m ? m.cost / Math.max(1, m.n) : 0, maxCost: m?.maxCost ?? 0, maxGap: m?.maxGap ?? 0, hz, repeats: v.repeats };
+        p.m = null;
+        p.v = { ticks: 0, repeats: 0, since: now, last: now, intervals: 0 };
+      }
+      mpv.vsync(id);
+    };
     // Its state followed, and its size on screen (frames rendered no bigger).
     const tick = () => {
       if (p.gone) return;
@@ -215,6 +233,7 @@
       const dpr = devicePixelRatio || 1;
       p.maxW = Math.round(Math.max(r.width, 160) * dpr);
       p.maxH = Math.round(Math.max(r.height, 90) * dpr);
+      vsync(performance.now(), deliver());
       if (performance.now() - p.lastState > 100) update(p);
     requestAnimationFrame(tick);
     };
@@ -337,7 +356,9 @@
         t += row("Decoder", st["hwdec-current"] && st["hwdec-current"] !== "no" ? `hardware (${st["hwdec-current"]})` : "software");
         t += row("FPS", `${p.fps ? p.fps.fps.toFixed(1) : "–"} shown, ${Number.isFinite(n("estimated-vf-fps")) ? n("estimated-vf-fps").toFixed(1) : "–"} decoded, ${st["container-fps"] ? Number(st["container-fps"]).toFixed(2) : "–"} the video's`);
         t += row("Dropped", `${st["frame-drop-count"] ?? 0} by mpv, ${st["decoder-frame-drop-count"] ?? 0} by the decoder, ${st.skipped ?? 0} not shown in time`);
-        t += row("Smooth", p.fps ? `${p.fps.late} frames late in the last second (over a refresh), longest gap ${p.fps.maxGap.toFixed(0)} ms` : "–");
+        const cf = Number(st["container-fps"]) || 0;
+        const expected = p.fps && cf ? Math.max(0, Math.round(p.fps.hz - cf * (Number(st.speed) || 1))) : 0;
+        t += row("Smooth", p.fps ? `${p.fps.repeats} refreshes repeated a frame in the last second (${expected} expected: ${cf ? cf.toFixed(2) : "?"} fps on ${p.fps.hz.toFixed(1)} Hz), ${st.skipped ?? 0} frames never shown` : "–");
         t += row("Page", `${p.fps ? p.fps.cost.toFixed(1) : "–"} ms a frame (max ${p.fps ? p.fps.maxCost.toFixed(1) : "–"}), the render thread's gaps up to ${Number(st.render_gap_ms || 0).toFixed(0)} ms`);
         t += row("Bitrate", `video ${kb(n("video-bitrate"))}, audio ${st["audio-codec-name"] ?? "?"} ${kb(n("audio-bitrate"))}`);
         t += row("Buffer", `${Number.isFinite(n("demuxer-cache-duration")) ? n("demuxer-cache-duration").toFixed(1) : "–"} s ahead, A/V ${Number.isFinite(n("avsync")) ? (n("avsync") * 1000).toFixed(0) : "–"} ms`);
