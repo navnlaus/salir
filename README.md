@@ -38,9 +38,12 @@ Needs Rust, a C compiler (the example plugin), curl, tar, and a Vulkan driver.
 CEF is its official prebuilt release (CEF_VERSION in the Makefile), verified
 against its SHA-1, only its runtime files kept: 355 MB stripped.
 
-**CEF 156** (beta, for now): the first where shared textures work on NVIDIA
+**CEF 156** (156.0.32, stable): the first where shared textures work on NVIDIA
 ([CEF #4238](https://github.com/chromiumembedded/cef/pull/4238)); with 154 the
-frames come empty there. The Rust bindings are [cef-rs](https://github.com/tauri-apps/cef-rs)'s
+frames come empty there; 156.0.27 and later: closing a page's developer tools (a window of
+Chrome's own, CEF's only kind) no longer shuts Chrome down, every page's process with it, where
+the app drives CEF's loop as salir does ([CEF #4353](https://github.com/chromiumembedded/cef/issues/4353)).
+The Rust bindings are [cef-rs](https://github.com/tauri-apps/cef-rs)'s
 for CEF 154's API, which CEF 156 still serves (it keeps API versions back to 133);
 cef-rs's build script isn't used (`dox`): salir links the CEF it fetched. Its
 calls are all in `src/browser.rs`.

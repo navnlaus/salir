@@ -46,7 +46,7 @@
 //! or back to the app's page) {"input": bool} (the pointer to it where it is: false while
 //! the app's page shows something over it) {"dialog": {id, ok, text}} {"files": {id, paths}}
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
-//! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true} {"windowFullscreen": bool}
+//! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! (the window's: for a page's fullscreen, the app's page laid out for it)
 
 use crate::browser::{PageState, Shared};
@@ -238,6 +238,20 @@ pub fn close_unadopted() {
 
 /// A page a view opens: off screen too, its own state (its size its opener's till it's shown).
 pub fn popup(opener: &Shared, url: &str, disposition: WindowOpenDisposition) -> Shared {
+    let (shared, id) = pending(opener);
+    let how = match disposition {
+        WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
+        WindowOpenDisposition::NEW_POPUP => "popup",
+        WindowOpenDisposition::NEW_WINDOW => "window",
+        _ => "tab",
+    };
+    push(opener, json!({ "popup": { "id": id, "url": url, "disposition": how } }));
+    shared
+}
+
+// A page a view opened (a popup, its developer tools), off screen, for a view to adopt: its state
+// (as its opener's: its size, scale, keys kept, downloads' place), and its number.
+fn pending(opener: &Shared) -> (Shared, u64) {
     let (size, scale, frame_rate) = {
         let s = opener.state.borrow();
         (s.size, s.scale, s.frame_rate)
@@ -252,14 +266,7 @@ pub fn popup(opener: &Shared, url: &str, disposition: WindowOpenDisposition) -> 
         *n.borrow()
     });
     PENDING.with(|p| p.borrow_mut().insert(id, (shared.clone(), Instant::now())));
-    let how = match disposition {
-        WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
-        WindowOpenDisposition::NEW_POPUP => "popup",
-        WindowOpenDisposition::NEW_WINDOW => "window",
-        _ => "tab",
-    };
-    push(opener, json!({ "popup": { "id": id, "url": url, "disposition": how } }));
-    shared
+    (shared, id)
 }
 
 /// What's passed to a view's page's process with it: it's a web page (no window.salir there), where
@@ -761,9 +768,15 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
             }
         }
     }
-    if let (Some(_), Some(h)) = (m.get("devtools"), &host) {
-        let info = WindowInfo { runtime_style: RuntimeStyle::ALLOY, ..Default::default() };
-        h.show_dev_tools(Some(&info), None, None, None);
+    // Its developer tools: a window of Chrome's own (CEF's only kind for them: "windowless
+    // rendering is not supported for this DevTools window"), a client of their own. Again: shown
+    // again; false: closed.
+    if let (Some(on), Some(h)) = (m.get("devtools"), &host) {
+        if on.as_bool() == Some(false) {
+            h.close_dev_tools();
+        } else {
+            h.show_dev_tools(Some(&WindowInfo::default()), Some(&mut crate::browser::DevToolsClient::new()), None, None);
+        }
     }
 }
 

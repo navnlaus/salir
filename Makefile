@@ -9,12 +9,14 @@
 #   make clean           salir's build; `make distclean` CEF too
 #
 # CEF is Chromium as a library: its official prebuilt binaries (building Chromium
-# takes hours and 100+ GB), checked against their SHA-1. 156 (beta): the first with
-# shared textures working on NVIDIA (CEF #4238). Linux x86-64 only, so far.
+# takes hours and 100+ GB), checked against their SHA-1. 156: the first with shared
+# textures working on NVIDIA (CEF #4238); 156.0.27 and later: closing a page's developer
+# tools (a window of Chrome's own) no longer shuts Chrome down, every page's process with it,
+# with salir driving CEF's loop (CEF #4353). Linux x86-64 only, so far.
 
-CEF_VERSION  := 156.0.7+g47dbc1d+chromium-156.0.8078.17
-CEF_ARCHIVE  := cef_binary_$(CEF_VERSION)_linux64_beta_minimal.tar.bz2
-CEF_SHA1     := 7e9c0ee0e22ecfb3a513387def201b016fc89c84
+CEF_VERSION  := 156.0.32+g3d1f4ab+chromium-156.0.8078.109
+CEF_ARCHIVE  := cef_binary_$(CEF_VERSION)_linux64_minimal.tar.bz2
+CEF_SHA1     := cd3658f1ab87a50ce1cb5fedbac5dc29b8d2b596
 CEF_URL      := https://cef-builds.spotifycdn.com/$(subst +,%2B,$(CEF_ARCHIVE))
 
 DEBUG  ?= 0

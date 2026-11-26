@@ -600,6 +600,10 @@ wrap_life_span_handler! {
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
+                // (Another's: a page's own browser, once made, is the only one it's about.)
+                if self.shared.state.borrow().browser.as_ref().is_some_and(|b| b.identifier() != browser.identifier()) {
+                    return;
+                }
                 self.shared.state.borrow_mut().browser = Some(browser.clone());
                 if self.shared.state.borrow().web.is_some() {
                     crate::web::created(&self.shared, browser);
@@ -611,8 +615,13 @@ wrap_life_span_handler! {
             }
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
             let mut s = self.shared.state.borrow_mut();
+            if let (Some(b), Some(ours)) = (&browser, &s.browser)
+                && b.identifier() != ours.identifier()
+            {
+                return; // (another's closed, not its page)
+            }
             s.closed = true;
             s.browser = None;
             if let Some(web) = &mut s.web {
@@ -731,6 +740,14 @@ wrap_context_menu_handler! {
             }
         }
     }
+}
+
+// A web view's developer tools' (a window of Chrome's own): nothing of the view's handlers (its
+// title, address, loads, close: the view's, not theirs).
+wrap_client! {
+    pub(crate) struct DevToolsClient;
+
+    impl Client {}
 }
 
 wrap_client! {
