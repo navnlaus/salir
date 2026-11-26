@@ -250,6 +250,11 @@ JSON lines, commands on stdin, events on stdout (`src/control.rs`):
 ← {"popup": {"window": "w1", "url": "…"}}           (window.open, target=_blank: not opened)
 ```
 
+A link a window's page opens elsewhere (window.open, target=_blank, a link middle- or
+Ctrl-clicked, in the page or a frame in it: a video player's title) isn't opened by
+CEF: the page's told too, through `salir.on`, as a web view tells its app:
+`{openUrl: {url, disposition}}` ("tab", "background", "window").
+
 ### Debugging
 
 `SALIR_TRACE=1` (what salir does), `SALIR_CONSOLE=1` (pages' console),

@@ -478,11 +478,17 @@ impl App {
             if painted {
                 w.redraw();
             }
+            // (Its popups to the page too: {openUrl: {url, disposition}}, as a web view's are, for it to open.)
+            if let Some(page) = &w.page {
+                for (url, how) in &popups {
+                    page.deliver(&json!({ "$": "message", "message": { "openUrl": { "url": url, "disposition": how } } }));
+                }
+            }
             let id = w.id.clone();
             if let Some(e) = error {
                 self.report(&format!("window {id}: a frame couldn't be shared on the GPU: {e}"));
             }
-            for url in popups {
+            for (url, _) in popups {
                 if self.control {
                     control::emit(json!({ "popup": { "window": id, "url": url } }));
                 }

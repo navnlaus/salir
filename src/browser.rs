@@ -329,7 +329,7 @@ pub struct PageState {
     pub fullscreen: Option<bool>,
     pub cursor: Option<CursorIcon>,
     /// window.open()'s and target=_blank's addresses (not opened: the app's to).
-    pub popups: Vec<String>,
+    pub popups: Vec<(String, &'static str)>, // (its address, how: "tab", "background", "window")
     /// Its last frame, our copy; and its popup's (a <select>'s list), where it is (CSS pixels).
     pub page: Option<(wgpu::Texture, Layer)>,
     pub popup: Option<(wgpu::Texture, Layer)>,
@@ -621,7 +621,13 @@ wrap_life_span_handler! {
         ) -> ::std::os::raw::c_int {
             let url = target_url.map(|u| u.to_string()).unwrap_or_default();
             if self.shared.state.borrow().web.is_none() {
-                self.shared.state.borrow_mut().popups.push(url);
+                let how = match target_disposition {
+                    WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
+                    WindowOpenDisposition::NEW_WINDOW | WindowOpenDisposition::NEW_POPUP => "window",
+                    _ => "tab",
+                };
+                trace!("an app's page's popup ({how}): {url}");
+                self.shared.state.borrow_mut().popups.push((url, how));
                 return 1; // (not opened: the app's to)
             }
             // A web view's: opened, off screen, its opener its own (window.opener: a sign-in's
@@ -690,7 +696,8 @@ wrap_life_span_handler! {
 wrap_request_handler! {
     struct Requests {
         web: bool,
-        shared: Option<Shared>,
+        shared: Option<Shared>, // (a web view's)
+        app: Option<Shared>,    // (an app's page's)
     }
 
     impl RequestHandler {
@@ -698,7 +705,6 @@ wrap_request_handler! {
         // in front; Shift: a window): the app's to open ({"openUrl": {url, disposition}}), not this
         // page sent there (CEF's own way, as nothing else would take it).
         fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, target_url: Option<&CefString>, target_disposition: WindowOpenDisposition, _user_gesture: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
-            let Some(shared) = &self.shared else { return 0 };
             let how = match target_disposition {
                 WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
                 WindowOpenDisposition::NEW_FOREGROUND_TAB => "tab",
@@ -707,6 +713,13 @@ wrap_request_handler! {
             };
             let url = target_url.map(|u| u.to_string()).unwrap_or_default();
             trace!("a link opened elsewhere ({how}): {url}");
+            // An app's page's (or a frame's in it: a video's player's title middle-clicked): the
+            // app's, as its popups are (not a window of CEF's own).
+            if let Some(app) = &self.app {
+                app.state.borrow_mut().popups.push((url, how));
+                return 1;
+            }
+            let Some(shared) = &self.shared else { return 0 };
             if let Some(web) = &mut shared.state.borrow_mut().web {
                 web.events.push(serde_json::json!({ "openUrl": { "url": url, "disposition": how } }));
             }
@@ -984,7 +997,7 @@ pub struct WebHandlers {
 
 fn web_client(shared: &Shared) -> Client {
     let web = WebHandlers { load: crate::web::Loads::new(shared.clone()), find: crate::web::Finds::new(shared.clone()), jsdialog: crate::web::JsDialogs::new(shared.clone()), download: crate::web::Downloads::new(shared.clone()) };
-    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true, Some(shared.clone())), Dialogs::new(shared.clone()), None, Some(web))
+    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true, Some(shared.clone()), None), Dialogs::new(shared.clone()), None, Some(web))
 }
 
 /// A direct page's window: CEF's own, Chromium drawing into it and showing it (no
@@ -1015,7 +1028,7 @@ impl Page {
         };
         let renderer = direct.is_none().then(|| Renderer::new(shared.clone()));
         let files_origin = files.then(|| origin(url).to_string());
-        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false, None), Dialogs::new(shared.clone()), files_origin, None);
+        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false, None, Some(shared.clone())), Dialogs::new(shared.clone()), files_origin, None);
         if let Some(direct) = direct {
             let view = browser_view_create(Some(&mut client), Some(&url.into()), Some(&settings), None, None, Some(&mut PlainView::new()))?;
             window_create_top_level(Some(&mut DirectDelegate::new(view.clone(), shared.clone(), direct.title, direct.width, direct.height, direct.app_id)))?;
