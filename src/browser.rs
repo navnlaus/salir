@@ -622,6 +622,14 @@ wrap_life_span_handler! {
             }
             // A web view's: opened, off screen, its opener its own (window.opener: a sign-in's
             // popup answers it), for a view to adopt (web.rs).
+            // A magnet: link opened as a popup: the app's, if it takes downloads.
+            if url.starts_with("magnet:")
+                && let Some(web) = &mut self.shared.state.borrow_mut().web
+                && web.hand_off
+            {
+                web.events.push(serde_json::json!({ "handOff": { "url": url, "name": "", "mime": "", "size": -1 } }));
+                return 1;
+            }
             // (Not opened where the lists' popup rules say: an ad's.)
             let opener = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
             if let Some(why) = crate::web::popup_refused(&url, &opener) {
@@ -705,6 +713,15 @@ wrap_request_handler! {
         // then sent to an ad's address): closed.
         fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _user_gesture: ::std::os::raw::c_int, _is_redirect: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
             let (Some(shared), Some(frame), Some(request)) = (&self.shared, frame, request) else { return 0 };
+            // A magnet: link (a torrent): the app's, if it takes downloads ("handOff").
+            let target = CefString::from(&request.url()).to_string();
+            if target.starts_with("magnet:")
+                && let Some(web) = &mut shared.state.borrow_mut().web
+                && web.hand_off
+            {
+                web.events.push(serde_json::json!({ "handOff": { "url": target, "name": "", "mime": "", "size": -1 } }));
+                return 1;
+            }
             if frame.is_main() != 1 {
                 return 0;
             }

@@ -48,6 +48,8 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! (handOff: true, as it's made: its downloads, and magnet: links, the app's: {"handOff": {url,
+//! name, mime, size}}, not downloaded here; {download: url}, one the app asks for, is.)
 //! (A link it opens elsewhere, middle- or Ctrl-clicked: {"openUrl": {url, disposition}}, the app's to open.)
 //! (the window's: for a page's fullscreen, the app's page laid out for it)
 
@@ -69,6 +71,9 @@ pub struct WebState {
     pub start: Option<String>,
     /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
     pub video_note: Option<(String, Instant)>,
+    /// Downloads handed to the app ("handOff"), and those it's asked for here itself ({download}).
+    pub hand_off: bool,
+    pub downloading: HashSet<String>,
     /// A popup the app didn't want (discard()): closed as it's made.
     pub discarded: bool,
     /// The page that opened it, if it's a popup (its address: the lists' popup rules, as it goes on).
@@ -601,6 +606,18 @@ wrap_download_handler! {
 
         fn on_before_download(&self, _browser: Option<&mut Browser>, download_item: Option<&mut DownloadItem>, suggested_name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> ::std::os::raw::c_int {
             let (Some(item), Some(callback)) = (download_item, callback) else { return 0 };
+            // Handed off (the view's "handOff"): the app's to download (a download manager's), not
+            // here; but what the app itself asks for here ({download: url}: one it couldn't hand on).
+            let url = CefString::from(&item.url()).to_string();
+            if let Some(web) = &mut self.shared.state.borrow_mut().web
+                && web.hand_off
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && !web.downloading.remove(&url)
+            {
+                let name = suggested_name.map(|n| n.to_string()).unwrap_or_default();
+                web.events.push(json!({ "handOff": { "url": url, "name": name, "mime": CefString::from(&item.mime_type()).to_string(), "size": item.total_bytes() } }));
+                return 0; // (not downloaded here: CEF's default for a view, canceled)
+            }
             let dir = self.shared.state.borrow().web.as_ref().and_then(|w| w.downloads_dir.clone()).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads"));
             let _ = std::fs::create_dir_all(&dir);
             let name = suggested_name.map(|n| n.to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "download".into());
@@ -773,6 +790,10 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         }
     }
     if let (Some(url), Some(h)) = (str_of("download"), &host) {
+        // (Downloaded here, not handed off again: the app's asked for it.)
+        if let Some(web) = &mut shared.state.borrow_mut().web {
+            web.downloading.insert(url.to_string());
+        }
         h.start_download(Some(&url.into()));
     }
     if let Some(d) = m.get("downloadControl") {

@@ -688,6 +688,7 @@ impl App {
                 if let Some(dir) = opt("downloads") {
                     web.downloads_dir = Some(dir.into());
                 }
+                web.hand_off = options.get("handOff").and_then(Value::as_bool).unwrap_or(false);
             }
             if let Some(keys) = options.get("keys") {
                 crate::web::set_keys(&shared, keys);
