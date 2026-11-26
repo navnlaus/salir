@@ -25,6 +25,7 @@ mod gpu;
 mod keys;
 mod mpvvideo;
 mod plugin;
+mod popups;
 mod web;
 #[cfg(target_os = "linux")]
 mod dmabuf;

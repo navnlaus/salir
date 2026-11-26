@@ -145,8 +145,15 @@ each frame's due: the page's thread isn't in the way (a busy page, Twitch's scri
 30 to 300 ms at a time, held each frame given to it). A live stream's as browsers have it: its
 duration Infinity (Twitch's player paused one that had an end). The stats overlay lists the last
 minute's stutters (a new frame drawn later than the video's cadence allows); `SALIR_MPV_DEBUG=1`,
-each told on stderr too. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
-`SALIR_INJECT_TEST=none|nompv|noprivacy`: what salir puts in web pages left out (is it what a
+each told on stderr too. Popups: the filter lists' popup rules
+(`$popup`: [src/popups.rs](src/popups.rs); adblock-rust leaves them out) refuse a popup to an ad's
+address, as it's opened or as it goes there; and every web page is given first
+([src/page.js](src/page.js)) a guard against popunders: a tab or window opened while a listener
+for clicks on the whole page runs (window, document, body: an ad script's, opening at the page's
+first clicks) isn't opened; one opened by a link clicked, or a button's own listener, is. Either
+way the app's told (`{popupBlocked: {url, why}}`: it can offer it). salir's replacements in pages
+(page.js's, video.js's) say they're native, as the page's own functions would. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
+`SALIR_INJECT_TEST=none|nopage|nompv|noprivacy`: what salir puts in web pages left out (is it what a
 site trips on?). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
 display sync), not by the sound. Its place is told in the page's pixels (its zoom too); a frame's
 video, another site's too, placed by its parents (each tells the frame under it where it is:

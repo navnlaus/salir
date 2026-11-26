@@ -220,6 +220,8 @@ pub struct Video {
     sent: u64,
     last_frame: Option<Instant>,
     fps: f64, // the video's, for its cadence (stutters)
+    /// Its window's screen's time between refreshes (ms): a frame's held a whole number of them.
+    pub refresh_ms: f64,
     error: Option<String>,
     // Its key colour's edges in its page's last frame (found()): top, bottom (page pixels), and
     // whether each is the frame's own edge (cut there: not the element's).
@@ -282,7 +284,7 @@ impl Video {
                 std::thread::Builder::new().name("salir-mpv-state".into()).spawn(move || state_thread(h, shared)).ok()
             };
             trace!("mpv video {id}: {url}");
-            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, error: None, edges: None })
+            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, refresh_ms: 1000.0 / 60.0, error: None, edges: None })
         }
     }
 
@@ -515,9 +517,11 @@ impl Video {
         }
         if let Some(last) = self.last_frame {
             let gap = (now - last).as_secs_f64() * 1000.0;
-            // (A frame's time, and a refresh's slack: 60 fps on 100 Hz, every 10 or 20 ms; 30, seen.)
+            // (A frame's held a whole number of refreshes: its time, rounded up to them, is as long as
+            // it's ever due to be (60 fps on 100 Hz: 20 ms; 24 fps on 60 Hz: 50); a refresh more is seen.)
             let cadence = if self.fps > 1.0 { 1000.0 / self.fps } else { 0.0 };
-            if cadence > 0.0 && gap > cadence + 12.0 && gap < 2000.0 {
+            let due = (cadence / self.refresh_ms).ceil() * self.refresh_ms;
+            if cadence > 0.0 && gap > due + self.refresh_ms * 0.5 && gap < 2000.0 {
                 i.stutters.push_back((now, gap));
                 if std::env::var_os("SALIR_MPV_DEBUG").is_some() {
                     eprintln!("salir: mpv video {}: a stutter, {gap:.0} ms", self.id);

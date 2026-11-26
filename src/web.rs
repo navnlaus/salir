@@ -67,6 +67,8 @@ pub struct WebState {
     pub start: Option<String>,
     /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
     pub video_note: Option<(String, Instant)>,
+    /// The page that opened it, if it's a popup (its address: the lists' popup rules, as it goes on).
+    pub opened_by: Option<String>,
     /// Its page's videos mpv plays, drawn by salir where they are (videolayer.rs).
     #[cfg(target_os = "linux")]
     pub videos: Vec<crate::videolayer::Video>,
@@ -98,7 +100,12 @@ pub const COPY: &str = "salir-copy";
 pub const COPIED: &str = "salir-copied";
 
 /// In every web page before its own scripts: navigator.doNotTrack, globalPrivacyControl (the headers' DNT, Sec-GPC).
-pub const PRIVACY_JS: &str = "(() => { try { const d = (o, k, v) => Object.defineProperty(o, k, { get: () => v, configurable: true }); d(Navigator.prototype, 'doNotTrack', '1'); d(Navigator.prototype, 'globalPrivacyControl', true); } catch (e) {} })();";
+/// What every web page and frame is given first (page.js: native-looking replacements, popunders
+/// refused); and its report of a popup it refused, to the browser process ([url]).
+pub const PAGE_JS: &str = include_str!("page.js");
+pub const POPUP_BLOCKED: &str = "salir-popup-blocked";
+
+pub const PRIVACY_JS: &str = "(() => { try { const nat = Function.prototype[Symbol.for('salir.native')] ?? ((f) => f); const d = (o, k, v) => Object.defineProperty(o, k, { get: nat(function () { return v; }, 'get ' + k), configurable: true, enumerable: true }); d(Navigator.prototype, 'doNotTrack', '1'); d(Navigator.prototype, 'globalPrivacyControl', true); } catch (e) {} })();";
 
 // What web views say they are (the app's: Chrome's DevTools Emulation.setUserAgentOverride's params,
 // the User-Agent header, its client hints and navigator's with it), every view's.
@@ -237,8 +244,11 @@ pub fn close_unadopted() {
 }
 
 /// A page a view opens: off screen too, its own state (its size its opener's till it's shown).
-pub fn popup(opener: &Shared, url: &str, disposition: WindowOpenDisposition) -> Shared {
+pub fn popup(opener: &Shared, url: &str, opener_url: &str, disposition: WindowOpenDisposition) -> Shared {
     let (shared, id) = pending(opener);
+    if let Some(web) = &mut shared.state.borrow_mut().web {
+        web.opened_by = Some(opener_url.to_string());
+    }
     let how = match disposition {
         WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
         WindowOpenDisposition::NEW_POPUP => "popup",
@@ -290,6 +300,13 @@ static BLOCKLIST: RwLock<Option<(PathBuf, Arc<HashSet<String>>)>> = RwLock::new(
 // The filter list's rules (adblock-rust's engine): from which file, as it was then.
 type Filters = (PathBuf, Option<std::time::SystemTime>, Arc<std::sync::Mutex<adblock::Engine>>);
 static FILTERS: RwLock<Option<Filters>> = RwLock::new(None);
+// The same lists' popup rules (popups.rs: adblock-rust leaves them out).
+static POPUPS: RwLock<Option<Arc<crate::popups::Rules>>> = RwLock::new(None);
+
+/// Why a popup to `url`, opened by a page at `opener`, isn't to be opened (the lists' popup rules), or None.
+pub fn popup_refused(url: &str, opener: &str) -> Option<&'static str> {
+    POPUPS.read().unwrap().as_ref()?.refuses(url, opener)
+}
 static FILTERS_LOADING: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 static COSMETIC: RwLock<Option<String>> = RwLock::new(None);
 
@@ -312,6 +329,9 @@ pub fn set_filters(path: &Path) {
         let started = Instant::now();
         match std::fs::read_to_string(&path) {
             Ok(text) => {
+                let popups = crate::popups::Rules::parse(&text);
+                trace!("filters: {} popup rules", popups.len());
+                *POPUPS.write().unwrap() = Some(Arc::new(popups));
                 let mut set = adblock::lists::FilterSet::new(false);
                 let opts = adblock::lists::ParseOptions { rule_types: adblock::lists::RuleTypes::NetworkOnly, ..Default::default() };
                 set.add_filter_list(text, opts);

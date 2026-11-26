@@ -2134,6 +2134,7 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "pollster",
+ "regex",
  "serde_json",
  "wgpu",
  "winit",

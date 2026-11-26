@@ -7,6 +7,8 @@
 (() => {
   const mpv = globalThis.__salirMpv;
   delete globalThis.__salirMpv;
+  // (Replacements that say they're native: page.js's.)
+  const nat = Function.prototype[Symbol.for("salir.native")] ?? ((f) => f);
   if (!mpv || typeof MediaStreamTrackGenerator !== "function") return;
 
   // Sites whose players feed the video in pieces (Media Source) in H.264 only, but give a <video>
@@ -24,6 +26,7 @@
   const nativeSrc = Object.getOwnPropertyDescriptor(M, "src");
   const nativeSrcObject = Object.getOwnPropertyDescriptor(M, "srcObject");
   const nativeMuted = Object.getOwnPropertyDescriptor(M, "muted");
+  const nativePaused = Object.getOwnPropertyDescriptor(M, "paused");
   const players = new WeakMap(); // element -> its player
   const live = new Set(); // (for unload)
 
@@ -107,17 +110,17 @@
   const V = HTMLVideoElement.prototype;
   const nativePip = V.requestPictureInPicture;
   if (nativePip) {
-    V.requestPictureInPicture = function () {
+    V.requestPictureInPicture = nat(function requestPictureInPicture() {
       return players.has(this) ? Promise.reject(new DOMException("Picture-in-picture isn't available for this video", "NotSupportedError")) : nativePip.call(this);
-    };
+    });
   }
   for (const C of [globalThis.CanvasRenderingContext2D, globalThis.OffscreenCanvasRenderingContext2D]) {
     const draw = C?.prototype.drawImage;
     if (draw) {
-      C.prototype.drawImage = function (img, ...rest) {
+      C.prototype.drawImage = nat(function drawImage(img, ...rest) {
         if (players.has(img)) return;
         return draw.call(this, img, ...rest);
-      };
+      });
     }
   }
 
@@ -138,34 +141,34 @@
   };
   const playlist = () => [...playlists].reverse().find((p) => p.master)?.url ?? playlists.at(-1)?.url;
   const XHR = XMLHttpRequest.prototype, xhrOpen = XHR.open;
-  XHR.open = function (...args) {
+  XHR.open = nat(function open(...args) {
     this.addEventListener("load", () => {
       try {
         if (this.responseType === "" || this.responseType === "text") heard(this.responseURL, this.responseText);
       } catch { /* not text */ }
     });
     return xhrOpen.apply(this, args);
-  };
+  });
   const nativeFetch = globalThis.fetch;
-  globalThis.fetch = function (...args) {
+  globalThis.fetch = nat(function fetch(...args) {
     return nativeFetch.apply(this, args).then((res) => {
       const type = res.headers.get("content-type") || "", size = Number(res.headers.get("content-length") || 0);
       if (/mpegurl|text\/|octet-stream|^$/i.test(type) && !/video|audio|image/i.test(type) && (!size || size < 1 << 20)) res.clone().text().then((t) => heard(res.url, t), () => {});
       return res;
     });
-  };
+  });
   const MS = globalThis.MediaSource;
   const youtube = /(^|\.)(youtube\.com|youtube-nocookie\.com|googlevideo\.com)$/.test(location.hostname);
   if (MS && !youtube) {
     const supported = MS.isTypeSupported.bind(MS), add = MS.prototype.addSourceBuffer, objectURL = URL.createObjectURL;
-    MS.isTypeSupported = (type) => supported(type) || H264.test(String(type));
+    MS.isTypeSupported = nat(function isTypeSupported(type) { return supported(type) || H264.test(String(type)); });
     const sources = new Map(); // blob: address -> its Media Source
-    URL.createObjectURL = function (o) {
+    URL.createObjectURL = nat(function createObjectURL(o) {
       const u = objectURL.call(URL, o);
       if (o instanceof MS) sources.set(u, new WeakRef(o));
       return u;
-    };
-    MS.prototype.addSourceBuffer = function (type) {
+    });
+    MS.prototype.addSourceBuffer = nat(function addSourceBuffer(type) {
       if (supported(type) || !H264.test(String(type))) return add.call(this, type);
       const url = playlist();
       if (!url) throw new DOMException(`${type} isn't supported`, "NotSupportedError");
@@ -174,7 +177,7 @@
       const el = at && [...document.querySelectorAll("video"), ...[...roots].flatMap((r) => [...r.querySelectorAll("video")])].find((v) => nativeSrc.get.call(v) === at);
       if (el && !players.has(el)) takeOver(el, url, true);
       return stand(this, el);
-    };
+    });
   }
   const roots = new Set(); // shadow roots made (their videos)
   // A stand-in Media Source buffer: what's appended taken, its events as a real one's, its
@@ -206,12 +209,12 @@
   }
 
   // What mpv plays that Chromium here doesn't: said to be playable, so players give it to the element.
-  M.canPlayType = function (type) {
+  M.canPlayType = nat(function canPlayType(type) {
     const t = String(type).toLowerCase();
     if (/mpegurl|vnd\.apple/.test(t)) return "probably";
     if (/avc1|avc3|mp4a|hvc1|hev1|video\/mp4|video\/quicktime|video\/x-m4v|audio\/mp4|audio\/aac/.test(t)) return "probably";
     return native.canPlayType.call(this, type);
-  };
+  });
 
   // A taken-over element's own media events (the generated track's) are hidden: its are mpv's.
   const EVENTS = ["loadstart", "progress", "suspend", "abort", "error", "emptied", "stalled", "loadedmetadata", "loadeddata", "canplay", "canplaythrough", "playing", "waiting", "seeking", "seeked", "ended", "durationchange", "timeupdate", "play", "pause", "ratechange", "resize", "volumechange"];
@@ -236,16 +239,16 @@
   };
   addEventListener("error", onError, true);
   const attachShadow = Element.prototype.attachShadow;
-  Element.prototype.attachShadow = function (init) {
+  Element.prototype.attachShadow = nat(function attachShadow_(init) {
     const root = attachShadow.call(this, init);
     roots.add(root);
     root.addEventListener("error", onError, true);
     for (const type of EVENTS) root.addEventListener(type, hideNative, true);
     return root;
-  };
+  }, "attachShadow");
 
   // play() asked before Chromium gave up: answered once mpv has it.
-  M.play = function () {
+  M.play = nat(function play() {
     const p = players.get(this);
     if (p) return p.play();
     return native.play.call(this).catch((err) => new Promise((resolve, reject) => {
@@ -253,11 +256,11 @@
       this.__salirWantsPlay = true;
       setTimeout(() => (players.get(this)?.play().then(resolve, reject) ?? reject(err)), 400);
     }));
-  };
-  M.pause = function () {
+  });
+  M.pause = nat(function pause() {
     const p = players.get(this);
     return p ? p.pause() : native.pause.call(this);
-  };
+  });
 
   const ranges = (list) => ({ length: list.length, start: (i) => list[i][0], end: (i) => list[i][1] });
   const num = (v) => (v === undefined || v === "" ? NaN : Number(v));
@@ -365,7 +368,10 @@
       native.play.call(el).catch(() => {});
     }
     p.fire("loadstart");
-    if (el.autoplay || el.__salirWantsPlay) p.play();
+    // (Asked to play already: autoplay; or play() before Chromium gave up, or before its player's
+    // Media Source buffers came, the element Chromium's still: it was "playing", waiting for data.)
+    const playing = mse && !nativePaused.get.call(el);
+    if (el.autoplay || el.__salirWantsPlay || playing) p.play();
 
     // The element's picture: one frame of the key colour (magenta), the video's shape (so the
     // element fits it as it would the video: object-fit), small; salir draws mpv's picture where

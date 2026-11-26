@@ -797,9 +797,12 @@ impl App {
                     #[cfg(target_os = "linux")]
                     let moving = st.scrolled_at.is_some_and(|t| t.elapsed() < browser::SCROLLING);
                     #[cfg(target_os = "linux")]
+                    let refresh_ms = 1000.0 / st.frame_rate.max(1) as f64;
+                    #[cfg(target_os = "linux")]
                     if let (Some(web), Some(gl)) = (&mut st.web, &gl) {
                         let view = px.map(|r| [r[0], r[1], page_size.0 as f32, page_size.1 as f32]);
                         for v in &mut web.videos {
+                            v.refresh_ms = refresh_ms;
                             v.draw(gl, &gpu, view, page_size, scroll, moving, (ww, wh), &mut keys);
                         }
                         videos = !web.videos.is_empty();

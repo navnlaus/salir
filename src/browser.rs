@@ -232,6 +232,15 @@ wrap_render_process_handler! {
                 if test == "none" {
                     return;
                 }
+                // First: native-looking replacements, popunders refused (page.js).
+                if test != "nopage"
+                    && let Some(global) = context.global()
+                    && let Some(mut f) = v8_value_create_function(Some(&"__salirPopupBlocked".into()), Some(&mut PopupBlockedFn::new()))
+                {
+                    global.set_value_bykey(Some(&"__salirPopupBlocked".into()), Some(&mut f), V8Propertyattribute::default());
+                    let (mut retval, mut exception) = (None, None);
+                    context.eval(Some(&crate::web::PAGE_JS.into()), Some(&"salir://page.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                }
                 // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
                 if mpv && test != "nompv" {
                     crate::mpvvideo::install(context);
@@ -255,6 +264,25 @@ wrap_render_process_handler! {
             global.set_value_bykey(Some(&"__salirSend".into()), Some(&mut send), V8Propertyattribute::default());
             let (mut retval, mut exception) = (None, None);
             context.eval(Some(&BRIDGE.into()), Some(&"salir://bridge.js".into()), 1, Some(&mut retval), Some(&mut exception));
+        }
+    }
+}
+
+wrap_v8_handler! {
+    // A popup a web page's page.js refused: to the browser process (its view's {"popupBlocked"}).
+    struct PopupBlockedFn;
+
+    impl V8Handler {
+        fn execute(&self, _name: Option<&CefString>, _object: Option<&mut V8Value>, arguments: Option<&[Option<V8Value>]>, _retval: Option<&mut Option<V8Value>>, _exception: Option<&mut CefString>) -> ::std::os::raw::c_int {
+            let url = arguments.and_then(|a| a.first()).and_then(|a| a.as_ref()).map(|v| CefString::from(&v.string_value()).to_string()).unwrap_or_default();
+            let Some(frame) = v8_context_get_current_context().and_then(|c| c.frame()) else { return 1 };
+            if let Some(mut message) = process_message_create(Some(&crate::web::POPUP_BLOCKED.into())) {
+                if let Some(args) = message.argument_list() {
+                    args.set_string(0, Some(&url.as_str().into()));
+                }
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
+            1
         }
     }
 }
@@ -574,7 +602,7 @@ wrap_life_span_handler! {
         fn on_before_popup(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
@@ -594,8 +622,17 @@ wrap_life_span_handler! {
             }
             // A web view's: opened, off screen, its opener its own (window.opener: a sign-in's
             // popup answers it), for a view to adopt (web.rs).
+            // (Not opened where the lists' popup rules say: an ad's.)
+            let opener = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
+            if let Some(why) = crate::web::popup_refused(&url, &opener) {
+                trace!("popup refused ({why}): {url}");
+                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                    web.events.push(serde_json::json!({ "popupBlocked": { "url": url, "why": why } }));
+                }
+                return 1;
+            }
             let (Some(window_info), Some(client), Some(settings), Some(extra_info)) = (window_info, client, settings, extra_info) else { return 1 };
-            let shared = crate::web::popup(&self.shared, &url, target_disposition);
+            let shared = crate::web::popup(&self.shared, &url, &opener, target_disposition);
             window_info.windowless_rendering_enabled = 1;
             window_info.shared_texture_enabled = shared_textures() as _;
             settings.windowless_frame_rate = frame_rate(&self.shared);
@@ -645,6 +682,26 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // A popup's page going to where the lists' popup rules say no popup goes (opened blank,
+        // then sent to an ad's address): closed.
+        fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, _user_gesture: ::std::os::raw::c_int, _is_redirect: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
+            let (Some(shared), Some(frame), Some(request)) = (&self.shared, frame, request) else { return 0 };
+            if frame.is_main() != 1 {
+                return 0;
+            }
+            let opener = shared.state.borrow().web.as_ref().and_then(|w| w.opened_by.clone());
+            let url = CefString::from(&request.url()).to_string();
+            let Some(why) = opener.and_then(|o| crate::web::popup_refused(&url, &o)) else { return 0 };
+            trace!("popup refused as it went on ({why}): {url}");
+            if let Some(web) = &mut shared.state.borrow_mut().web {
+                web.events.push(serde_json::json!({ "popupBlocked": { "url": url, "why": why } }));
+            }
+            if let Some(h) = browser.and_then(|b| b.host()) {
+                h.close_browser(1);
+            }
+            1
+        }
+
         // A web view's page's process gone (crashed, killed): its videos (videolayer.rs) with it.
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus, _error_code: ::std::os::raw::c_int, _error_string: Option<&CefString>) {
             #[cfg(target_os = "linux")]
@@ -810,6 +867,14 @@ wrap_client! {
                 let Some(args) = message.argument_list() else { return 1 };
                 let s = |i: usize| CefString::from(&args.string(i)).to_string();
                 crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4));
+                return 1;
+            }
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::POPUP_BLOCKED {
+                let url = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
+                trace!("popup refused (opened by a listener on the whole page): {url}");
+                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                    web.events.push(serde_json::json!({ "popupBlocked": { "url": url, "why": "page" } }));
+                }
                 return 1;
             }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::mpvvideo::NOTE {
