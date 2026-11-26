@@ -94,6 +94,32 @@ don't cut it (draw the corners over it). salir sends all the window's input to
 the page; the page decides what's on top.
 
 From script, the same: `salir.embed(element, kind, options)` → `{ send, on, remove }`.
+
+### Web views
+
+`kind="web"` is salir's own: a **web page** in the app's page, where the element is
+(a browser's tab). It's a page of its own, off screen like the app's, in a profile
+of its own (`profile`: cookies, storage and cache kept in the app's data under that
+name; one starting with `private`, in memory only), with no `window.salir` in it:
+it's the web's, not the app's. Where it is, the pointer is its (but while the app
+says `{input: false}`: a menu of the app's over it); a click in it gives it the
+keyboard, but for the keys the app keeps (`keys: ["Ctrl+L", "F5"]`: they come to
+the app's page as `{key}` messages).
+
+```js
+const tab = salir.embed(box, "web", { url: "https://example.com", profile: "default", keys: ["Ctrl+L"] });
+tab.on((m) => …);        // {address}, {title}, {icons}, {loading, back, forward}, {progress}, {status},
+                         // {popup: {id, url, disposition}}, {download: {...}}, {menu: {...}}, {dialog: {...}},
+                         // {files: {...}}, {found: {...}}, {fullscreen}, {key}, {closed}...
+tab.send({ go: "https://…" });   // {back} {forward} {reload} {stop} {zoom} {find} {edit: "copy"} {focus}
+                                 // {input} {dialog} {files} {download} {pdf: path} {mute} {devtools}...
+```
+
+A page it opens (`window.open`, a link to a new tab) is a page of its own, its opener
+its (a sign-in's popup answers it), shown when a web view adopts it
+(`salir.embed(el, "web", { adopt: id })`, the `popup` message's id). `blocklist`: a
+hosts file whose requests are refused. [src/web.rs](src/web.rs) has it all.
+
 And messages with the app:
 
 ```js

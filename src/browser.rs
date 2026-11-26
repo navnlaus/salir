@@ -76,6 +76,7 @@ pub fn start(cache: &std::path::Path) -> bool {
         },
         ..Default::default()
     };
+    crate::web::set_root(cache);
     initialize(Some(args.as_main_args()), Some(&settings), Some(&mut SalirApp::new()), std::ptr::null_mut()) == 1
 }
 
@@ -154,11 +155,32 @@ wrap_browser_process_handler! {
 }
 
 // In a page's process: window.salir, its native half a function that sends a process message.
+// Not in a web view's (web.rs): a web page's, not the app's (marked so as it's made: extra_info).
+thread_local! {
+    static WEB_PAGES: RefCell<std::collections::HashSet<i32>> = RefCell::new(Default::default());
+}
+
 wrap_render_process_handler! {
     struct Bridge;
 
     impl RenderProcessHandler {
-        fn on_context_created(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
+        fn on_browser_created(&self, browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
+            let (Some(browser), Some(extra)) = (browser, extra_info) else { return };
+            if extra.bool(Some(&crate::web::WEB_MARK.into())) == 1 {
+                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier()));
+            }
+        }
+
+        fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                WEB_PAGES.with(|w| w.borrow_mut().remove(&browser.identifier()));
+            }
+        }
+
+        fn on_context_created(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
+            if browser.is_none_or(|b| WEB_PAGES.with(|w| w.borrow().contains(&b.identifier()))) {
+                return;
+            }
             let Some(context) = context else { return };
             let Some(global) = context.global() else { return };
             let Some(mut send) = v8_value_create_function(Some(&"__salirSend".into()), Some(&mut SendFn::new())) else { return };
@@ -225,6 +247,10 @@ pub struct PageState {
     /// a dialog that came first, waiting for them (the two come by different ways).
     pub(crate) files: HashMap<String, Vec<String>>,
     pub(crate) file_dialogs: HashMap<String, FileDialogCallback>,
+    /// A web view's (web.rs): what it has beside; None: an app's page.
+    pub web: Option<crate::web::WebState>,
+    /// Its browser, once made, where it's made by CEF (a page a web view opened).
+    pub(crate) browser: Option<Browser>,
 }
 
 impl PageState {
@@ -359,11 +385,47 @@ wrap_display_handler! {
 
     impl DisplayHandler {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            self.shared.state.borrow_mut().title = title.map(|t| t.to_string());
+            let title = title.map(|t| t.to_string());
+            let mut s = self.shared.state.borrow_mut();
+            match &mut s.web {
+                Some(web) => web.events.push(serde_json::json!({ "title": title.unwrap_or_default() })),
+                None => s.title = title,
+            }
         }
 
         fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: ::std::os::raw::c_int) {
-            self.shared.state.borrow_mut().fullscreen = Some(fullscreen != 0);
+            let mut s = self.shared.state.borrow_mut();
+            match &mut s.web {
+                Some(web) => web.events.push(serde_json::json!({ "fullscreen": fullscreen != 0 })), // (the app's to show it so)
+                None => s.fullscreen = Some(fullscreen != 0),
+            }
+        }
+
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+            if frame.is_some_and(|f| f.is_main() == 1)
+                && let Some(web) = &mut self.shared.state.borrow_mut().web
+            {
+                web.events.push(serde_json::json!({ "address": url.map(|u| u.to_string()).unwrap_or_default() }));
+            }
+        }
+
+        fn on_favicon_urlchange(&self, _browser: Option<&mut Browser>, icon_urls: Option<&mut CefStringList>) {
+            let icons: Vec<String> = icon_urls.map(|l| CefStringList::from(<*mut cef::sys::_cef_string_list_t>::from(l)).into_iter().collect()).unwrap_or_default();
+            if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                web.events.push(serde_json::json!({ "icons": icons }));
+            }
+        }
+
+        fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
+            if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                web.events.push(serde_json::json!({ "status": value.map(|v| v.to_string()).unwrap_or_default() }));
+            }
+        }
+
+        fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
+            if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                web.events.push(serde_json::json!({ "progress": progress }));
+            }
         }
 
         fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: ::std::os::raw::c_ulong, type_: CursorType, _custom_cursor_info: Option<&CursorInfo>) -> ::std::os::raw::c_int {
@@ -398,29 +460,64 @@ wrap_life_span_handler! {
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
+            target_disposition: WindowOpenDisposition,
             _user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
-            _extra_info: Option<&mut Option<DictionaryValue>>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
+            extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            self.shared.state.borrow_mut().popups.push(target_url.map(|u| u.to_string()).unwrap_or_default());
-            1 // (not opened)
+            let url = target_url.map(|u| u.to_string()).unwrap_or_default();
+            if self.shared.state.borrow().web.is_none() {
+                self.shared.state.borrow_mut().popups.push(url);
+                return 1; // (not opened: the app's to)
+            }
+            // A web view's: opened, off screen, its opener its own (window.opener: a sign-in's
+            // popup answers it), for a view to adopt (web.rs).
+            let (Some(window_info), Some(client), Some(settings), Some(extra_info)) = (window_info, client, settings, extra_info) else { return 1 };
+            let shared = crate::web::popup(&self.shared, &url, target_disposition);
+            window_info.windowless_rendering_enabled = 1;
+            window_info.shared_texture_enabled = shared_textures() as _;
+            settings.windowless_frame_rate = 60;
+            settings.background_color = WEB_BACKGROUND;
+            *client = Some(web_client(&shared));
+            *extra_info = crate::web::extra_info();
+            0
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                self.shared.state.borrow_mut().browser = Some(browser.clone());
+                // (Its size may have been set before it was made: a web view's, as its element came.)
+                if let Some(h) = browser.host() {
+                    h.was_resized();
+                }
+            }
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            self.shared.state.borrow_mut().closed = true;
+            let mut s = self.shared.state.borrow_mut();
+            s.closed = true;
+            s.browser = None;
+            if let Some(web) = &mut s.web {
+                web.events.push(serde_json::json!({ "closed": true }));
+            }
         }
     }
 }
 
 wrap_request_handler! {
-    struct Requests;
+    struct Requests {
+        web: bool,
+    }
 
     impl RequestHandler {
+        fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _request: Option<&mut Request>, _is_navigation: ::std::os::raw::c_int, _is_download: ::std::os::raw::c_int, _request_initiator: Option<&CefString>, _disable_default_handling: Option<&mut ::std::os::raw::c_int>) -> Option<ResourceRequestHandler> {
+            if self.web { crate::web::request_handler() } else { None }
+        }
+
         // A certificate error let through for a trusted certificate (trust_certificate), the very one.
         fn on_certificate_error(&self, _browser: Option<&mut Browser>, _cert_error: Errorcode, _request_url: Option<&CefString>, ssl_info: Option<&mut Sslinfo>, callback: Option<&mut Callback>) -> ::std::os::raw::c_int {
             let der = ssl_info.and_then(|i| i.x509_certificate()).and_then(|c| c.derencoded()).map(|b| {
@@ -450,8 +547,13 @@ wrap_dialog_handler! {
     }
 
     impl DialogHandler {
-        fn on_file_dialog(&self, _browser: Option<&mut Browser>, _mode: FileDialogMode, _title: Option<&CefString>, _default_file_path: Option<&CefString>, accept_filters: Option<&mut CefStringList>, _accept_extensions: Option<&mut CefStringList>, _accept_descriptions: Option<&mut CefStringList>, callback: Option<&mut FileDialogCallback>) -> ::std::os::raw::c_int {
+        fn on_file_dialog(&self, _browser: Option<&mut Browser>, mode: FileDialogMode, _title: Option<&CefString>, _default_file_path: Option<&CefString>, accept_filters: Option<&mut CefStringList>, _accept_extensions: Option<&mut CefStringList>, _accept_descriptions: Option<&mut CefStringList>, callback: Option<&mut FileDialogCallback>) -> ::std::os::raw::c_int {
             let filters: Vec<String> = accept_filters.map(|l| CefStringList::from(<*mut cef::sys::_cef_string_list_t>::from(l)).into_iter().collect()).unwrap_or_default();
+            if self.shared.state.borrow().web.is_some() {
+                let Some(callback) = callback else { return 0 };
+                crate::web::file_dialog(&self.shared, mode, filters, callback);
+                return 1;
+            }
             let Some(token) = filters.iter().find_map(|f| f.strip_prefix(FILES_TOKEN)) else { return 0 };
             let Some(callback) = callback else { return 0 };
             let mut s = self.shared.state.borrow_mut();
@@ -466,7 +568,7 @@ wrap_dialog_handler! {
     }
 }
 
-fn give_files(callback: &FileDialogCallback, paths: &[String]) {
+pub(crate) fn give_files(callback: &FileDialogCallback, paths: &[String]) {
     if paths.is_empty() {
         return callback.cancel();
     }
@@ -485,14 +587,22 @@ fn origin(url: &str) -> &str {
     }
 }
 
-// No context menu of CEF's (it would need a window of its own): pages make their own.
+// No context menu of CEF's (it would need a window of its own): pages make their own; a web
+// view's app is told where one was asked for, and what's there (web.rs).
 wrap_context_menu_handler! {
-    struct NoMenu;
+    struct NoMenu {
+        shared: Shared,
+    }
 
     impl ContextMenuHandler {
-        fn on_before_context_menu(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _params: Option<&mut ContextMenuParams>, model: Option<&mut MenuModel>) {
+        fn on_before_context_menu(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, params: Option<&mut ContextMenuParams>, model: Option<&mut MenuModel>) {
             if let Some(model) = model {
                 model.clear();
+            }
+            if self.shared.state.borrow().web.is_some()
+                && let Some(params) = params
+            {
+                crate::web::context_menu(&self.shared, params);
             }
         }
     }
@@ -508,6 +618,7 @@ wrap_client! {
         requests: RequestHandler,
         dialogs: DialogHandler,
         files_origin: Option<String>, // salir.files() allowed (WindowOptions::files): from this origin's top frame
+        web: Option<WebHandlers>,
     }
 
     impl Client {
@@ -529,10 +640,22 @@ wrap_client! {
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(self.dialogs.clone())
         }
+        fn load_handler(&self) -> Option<LoadHandler> {
+            self.web.as_ref().map(|w| w.load.clone())
+        }
+        fn find_handler(&self) -> Option<FindHandler> {
+            self.web.as_ref().map(|w| w.find.clone())
+        }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            self.web.as_ref().map(|w| w.jsdialog.clone())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            self.web.as_ref().map(|w| w.download.clone())
+        }
 
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
-            if CefString::from(&message.name()).to_string() != MESSAGE {
+            if self.web.is_some() || CefString::from(&message.name()).to_string() != MESSAGE { // (a web page has no window.salir: not its)
                 return 0;
             }
             let Some(text) = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()) else { return 1 };
@@ -556,6 +679,28 @@ wrap_client! {
             1
         }
     }
+}
+
+/// What's under a web page where it draws nothing (as a browser's: white).
+const WEB_BACKGROUND: u32 = 0xffffffff;
+
+// Pages' frames shared on the GPU (else through memory: SALIR_SHARED_TEXTURES=0).
+fn shared_textures() -> bool {
+    cfg!(target_os = "linux") && std::env::var("SALIR_SHARED_TEXTURES").as_deref() != Ok("0")
+}
+
+/// A web view's handlers (web.rs), beside every page's.
+#[derive(Clone)]
+pub struct WebHandlers {
+    load: LoadHandler,
+    find: FindHandler,
+    jsdialog: JsdialogHandler,
+    download: DownloadHandler,
+}
+
+fn web_client(shared: &Shared) -> Client {
+    let web = WebHandlers { load: crate::web::Loads::new(shared.clone()), find: crate::web::Finds::new(shared.clone()), jsdialog: crate::web::JsDialogs::new(shared.clone()), download: crate::web::Downloads::new(shared.clone()) };
+    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true), Dialogs::new(shared.clone()), None, Some(web))
 }
 
 /// A direct page's window: CEF's own, Chromium drawing into it and showing it (no
@@ -586,7 +731,7 @@ impl Page {
         };
         let renderer = direct.is_none().then(|| Renderer::new(shared.clone()));
         let files_origin = files.then(|| origin(url).to_string());
-        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(), Requests::new(), Dialogs::new(shared.clone()), files_origin);
+        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false), Dialogs::new(shared.clone()), files_origin, None);
         if let Some(direct) = direct {
             let view = browser_view_create(Some(&mut client), Some(&url.into()), Some(&settings), None, None, Some(&mut PlainView::new()))?;
             window_create_top_level(Some(&mut DirectDelegate::new(view.clone(), shared.clone(), direct.title, direct.width, direct.height, direct.app_id)))?;
@@ -597,14 +742,39 @@ impl Page {
             // SALIR_SHARED_TEXTURES=0: the page's frames through memory (on_paint), not shared
             // on the GPU (on_accelerated_paint): slower, but no GPU memory shared between
             // Chromium's process and this one (for telling whether that's what upsets a driver).
-            shared_texture_enabled: (cfg!(target_os = "linux") && std::env::var("SALIR_SHARED_TEXTURES").as_deref() != Ok("0")) as _,
+            shared_texture_enabled: shared_textures() as _,
             ..Default::default()
         };
         browser_host_create_browser_sync(Some(&window_info), Some(&mut client), Some(&url.into()), Some(&settings), None, None).map(|browser| Page { browser: Some(browser), view: None, shared: shared.clone() })
     }
 
-    fn browser(&self) -> Option<Browser> {
-        self.browser.clone().or_else(|| self.view.as_ref()?.browser())
+    /// A web view (web.rs): a web page at `url`, in profile `context`, off screen.
+    pub fn open_web(shared: &Shared, url: &str, context: Option<RequestContext>) -> Option<Page> {
+        let settings = BrowserSettings { windowless_frame_rate: 60, background_color: WEB_BACKGROUND, ..Default::default() };
+        let window_info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: shared_textures() as _, ..Default::default() };
+        let mut extra = crate::web::extra_info();
+        let mut context = context;
+        // (Made when its profile's ready: a new one's isn't at once. Its browser comes to
+        // LifeSpan::on_after_created, as a popup's does.)
+        let made = browser_host_create_browser(Some(&window_info), Some(&mut web_client(shared)), Some(&url.into()), Some(&settings), extra.as_mut(), context.as_mut());
+        (made == 1).then(|| Page { browser: None, view: None, shared: shared.clone() })
+    }
+
+    /// A page a web view opened (web.rs: its browser CEF's to make, if it hasn't yet).
+    pub fn adopted(shared: &Shared) -> Page {
+        Page { browser: None, view: None, shared: shared.clone() }
+    }
+
+    /// Its browser (a web view's, for what the app's page has done to it: web.rs).
+    pub fn browser(&self) -> Option<Browser> {
+        self.browser.clone().or_else(|| self.view.as_ref()?.browser()).or_else(|| self.shared.state.borrow().browser.clone())
+    }
+
+    /// Hidden (not drawn, its timers slowed) or shown again.
+    pub fn hidden(&self, hidden: bool) {
+        if let Some(h) = self.host() {
+            h.was_hidden(hidden as _);
+        }
     }
 
     /// A direct page's title shown (its window's).

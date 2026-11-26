@@ -23,6 +23,7 @@ mod embed;
 mod gpu;
 mod keys;
 mod plugin;
+mod web;
 #[cfg(target_os = "linux")]
 mod dmabuf;
 #[cfg(target_os = "linux")]

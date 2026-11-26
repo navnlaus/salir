@@ -1,0 +1,559 @@
+//! Web views: web pages in an app's page (salir.embed(element, "web", options)), each
+//! a page of its own, off screen, drawn where its element is. Not the app's: no
+//! window.salir in them; what happens in them (where they are, their title, a
+//! download...) comes to the app's page as the embed's messages, and the app's
+//! page drives them with its own (go, back, find...). A browser's tabs.
+//!
+//! Options (all but url optional):
+//!   url        where it starts
+//!   profile    its cookies, storage and cache: kept in the app's data under that name
+//!              ("default" if none); a name starting with "private": only in memory, gone
+//!              with the app (every view of that name sharing it till then)
+//!   adopt      a page another view opened (a "popup" message's id), shown in this one
+//!   keys       the keys that go to the app's page while the view has the keyboard, as
+//!              ["Ctrl+L", "Ctrl+Shift+Tab", "Alt+ArrowLeft", "F5"]: a {"key": "Ctrl+L"} message
+//!   downloads  the folder downloads are saved in (else ~/Downloads)
+//!   blocklist  a file of hosts whose requests are refused, but a page's own address (a
+//!              hosts file: "0.0.0.0 ads.example.com", or a host a line, "||host^" too;
+//!              every view's, the last one given): a host's subdomains with it
+//!
+//! Messages from the view: {"address": url} {"title": text} {"icons": [url]}
+//! {"loading": bool, "back": bool, "forward": bool} {"progress": 0..1} {"status": text}
+//! (a link's address, hovered) {"error": {code, text, url}} {"fullscreen": bool}
+//! {"found": {count, active, final}} {"menu": {x, y, link, src, media, selection,
+//! editable, page, frame}} (its context menu: the app's to show) {"dialog": {id, type,
+//! message, value, origin}} (alert/confirm/prompt: answered with "dialog")
+//! {"files": {id, mode, accept}} (a page's file dialog: answered with "files")
+//! {"download": {id, url, name, path, received, total, speed, state}} {"popup": {id, url,
+//! disposition}} (a page it opened: adopted by another view, or closed with "close" on
+//! one that adopts it) {"pdf": {path, ok}} {"key": "Ctrl+L"} {"pointerdown": button}
+//! (a click in it) {"focused": bool} (it has the keyboard) {"closed": true} (the page
+//! closed itself: window.close())
+//!
+//! To the view: {"go": url} {"back": true} {"forward": true} {"reload": ignore_cache}
+//! {"stop": true} {"zoom": level} (Chromium's: 0 is 100 %, each step ×1.2)
+//! {"find": {text, forward, matchCase, next}} {"findStop": true} {"edit": "undo" |
+//! "redo" | "cut" | "copy" | "paste" | "selectAll"} {"focus": bool} (the keyboard to it,
+//! or back to the app's page) {"input": bool} (the pointer to it where it is: false while
+//! the app's page shows something over it) {"dialog": {id, ok, text}} {"files": {id, paths}}
+//! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
+//! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true} {"windowFullscreen": bool}
+//! (the window's: for a page's fullscreen, the app's page laid out for it)
+
+use crate::browser::{PageState, Shared};
+use cef::*;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+/// A view's own (in its PageState), beside what every page has.
+#[derive(Default)]
+pub struct WebState {
+    /// What's happened in it, to tell the app's page.
+    pub events: Vec<Value>,
+    pub keys: HashSet<String>,
+    pub downloads_dir: Option<PathBuf>,
+    pub(crate) dialogs: HashMap<u64, JsdialogCallback>,
+    pub(crate) file_dialogs: HashMap<u64, FileDialogCallback>,
+    pub(crate) downloads: HashMap<u32, DownloadItemCallback>,
+    // Each download's last told: when, and in what state (progress told 4 times a second at most).
+    told: HashMap<u32, (Instant, String)>,
+    next: u64,
+}
+
+impl WebState {
+    fn next_id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
+fn push(shared: &Shared, event: Value) {
+    if let Some(web) = &mut shared.state.borrow_mut().web {
+        web.events.push(event);
+    }
+}
+
+// ---------------------------------------------------------------- profiles
+
+thread_local! {
+    static CONTEXTS: RefCell<HashMap<String, RequestContext>> = RefCell::new(HashMap::new());
+    // Pages views opened (window.open, a link to a new tab), till a view adopts them: by id,
+    // with when they came (closed if none does soon).
+    static PENDING: RefCell<HashMap<u64, (Shared, Instant)>> = RefCell::new(HashMap::new());
+    static NEXT_POPUP: RefCell<u64> = const { RefCell::new(0) };
+}
+
+static ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// The app's data's folder (CEF's root cache path): where profiles are kept.
+pub fn set_root(path: &Path) {
+    *ROOT.write().unwrap() = Some(path.to_path_buf());
+}
+
+/// The request context (cookies, storage, cache) of profile `name`.
+pub fn context(name: &str) -> Option<RequestContext> {
+    let name = if name.is_empty() { "default" } else { name };
+    CONTEXTS.with(|c| {
+        if let Some(ctx) = c.borrow().get(name) {
+            return Some(ctx.clone());
+        }
+        let private = name.starts_with("private");
+        let safe: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' }).collect();
+        let path = if private { String::new() } else { ROOT.read().unwrap().as_ref().map(|r| r.join(format!("web-{safe}")).to_string_lossy().into_owned()).unwrap_or_default() };
+        let settings = RequestContextSettings { cache_path: path.as_str().into(), persist_session_cookies: (!private) as _, ..Default::default() };
+        let ctx = request_context_create_context(Some(&settings), None)?;
+        trace!("web profile {name}{}", if private { " (in memory)" } else { "" });
+        c.borrow_mut().insert(name.to_string(), ctx.clone());
+        Some(ctx)
+    })
+}
+
+/// A page a view opened, for a view to adopt (`id` its "popup" message's).
+pub fn adopt(id: u64) -> Option<Shared> {
+    PENDING.with(|p| p.borrow_mut().remove(&id)).map(|(shared, _)| shared)
+}
+
+/// Pages opened that no view adopted in time: closed.
+pub fn close_unadopted() {
+    let stale: Vec<Shared> = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let old: Vec<u64> = p.iter().filter(|(_, (_, at))| at.elapsed() > Duration::from_secs(30)).map(|(id, _)| *id).collect();
+        old.into_iter().filter_map(|id| p.remove(&id)).map(|(s, _)| s).collect()
+    });
+    for shared in stale {
+        let browser = shared.state.borrow().browser.clone();
+        if let Some(h) = browser.and_then(|b| b.host()) {
+            h.close_browser(1);
+        }
+    }
+}
+
+/// A page a view opens: off screen too, its own state (its size its opener's till it's shown).
+pub fn popup(opener: &Shared, url: &str, disposition: WindowOpenDisposition) -> Shared {
+    let (size, scale) = {
+        let s = opener.state.borrow();
+        (s.size, s.scale)
+    };
+    let shared = Shared { state: std::rc::Rc::new(RefCell::new(PageState { size, scale, web: Some(WebState::default()), ..Default::default() })), gpu: opener.gpu.clone() };
+    if let (Some(from), Some(to)) = (&opener.state.borrow().web, &mut shared.state.borrow_mut().web) {
+        to.keys = from.keys.clone();
+        to.downloads_dir = from.downloads_dir.clone();
+    }
+    let id = NEXT_POPUP.with(|n| {
+        *n.borrow_mut() += 1;
+        *n.borrow()
+    });
+    PENDING.with(|p| p.borrow_mut().insert(id, (shared.clone(), Instant::now())));
+    let how = match disposition {
+        WindowOpenDisposition::NEW_BACKGROUND_TAB => "background",
+        WindowOpenDisposition::NEW_POPUP => "popup",
+        WindowOpenDisposition::NEW_WINDOW => "window",
+        _ => "tab",
+    };
+    push(opener, json!({ "popup": { "id": id, "url": url, "disposition": how } }));
+    shared
+}
+
+/// What's passed to a view's page's process: it's a web page (no window.salir there).
+pub fn extra_info() -> Option<DictionaryValue> {
+    let d = dictionary_value_create()?;
+    d.set_bool(Some(&WEB_MARK.into()), 1);
+    Some(d)
+}
+
+pub const WEB_MARK: &str = "salir-web";
+
+// ---------------------------------------------------------------- blocking
+
+static BLOCKLIST: RwLock<Option<(PathBuf, Arc<HashSet<String>>)>> = RwLock::new(None);
+
+/// Requests to the hosts in `path` refused from now on (read once: the same path again, kept).
+pub fn set_blocklist(path: &Path) {
+    if BLOCKLIST.read().unwrap().as_ref().is_some_and(|(p, _)| p == path) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        eprintln!("salir: blocklist {}: not read", path.display());
+        return;
+    };
+    let mut hosts = HashSet::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+            continue;
+        }
+        let host = if let Some(rule) = line.strip_prefix("||") {
+            match rule.strip_suffix('^') {
+                Some(h) if !h.contains(['/', '*', '$']) => h,
+                _ => continue,
+            }
+        } else {
+            let mut parts = line.split_whitespace();
+            let first = parts.next().unwrap_or("");
+            match parts.next() {
+                Some(h) if first.parse::<std::net::IpAddr>().is_ok() => h,
+                Some(_) => continue,
+                None => first,
+            }
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host.contains('.') && !matches!(host.as_str(), "localhost" | "localhost.localdomain" | "local" | "broadcasthost") {
+            hosts.insert(host);
+        }
+    }
+    trace!("blocklist {}: {} hosts", path.display(), hosts.len());
+    *BLOCKLIST.write().unwrap() = Some((path.to_path_buf(), Arc::new(hosts)));
+}
+
+fn blocked(url: &str) -> bool {
+    let Some(list) = BLOCKLIST.read().unwrap().as_ref().map(|(_, l)| l.clone()) else { return false };
+    let Some(rest) = url.split_once("://").map(|(_, r)| r) else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') { host } else { host.split(':').next().unwrap_or(host) };
+    let host = host.to_ascii_lowercase();
+    let mut h = host.as_str();
+    loop {
+        if list.contains(h) {
+            return true;
+        }
+        match h.split_once('.') {
+            Some((_, parent)) if parent.contains('.') => h = parent,
+            _ => return false,
+        }
+    }
+}
+
+wrap_resource_request_handler! {
+    pub struct Blocker;
+
+    impl ResourceRequestHandler {
+        // (On CEF's IO thread: the list is shared, read-locked.)
+        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
+            let Some(request) = request else { return ReturnValue::CONTINUE };
+            if request.resource_type() == ResourceType::MAIN_FRAME {
+                return ReturnValue::CONTINUE; // (a page asked for itself: shown, whatever it is)
+            }
+            let url = CefString::from(&request.url()).to_string();
+            if blocked(&url) {
+                trace!("blocked {url}");
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
+/// Requests' handler for views: the blocklist's, once there is one.
+pub fn request_handler() -> Option<ResourceRequestHandler> {
+    BLOCKLIST.read().unwrap().is_some().then(Blocker::new)
+}
+
+// ---------------------------------------------------------------- handlers
+
+wrap_load_handler! {
+    pub struct Loads {
+        shared: Shared,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: ::std::os::raw::c_int, can_go_back: ::std::os::raw::c_int, can_go_forward: ::std::os::raw::c_int) {
+            push(&self.shared, json!({ "loading": is_loading != 0, "back": can_go_back != 0, "forward": can_go_forward != 0 }));
+        }
+
+        fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, error_code: Errorcode, error_text: Option<&CefString>, failed_url: Option<&CefString>) {
+            if frame.is_none_or(|f| f.is_main() != 1) || error_code == Errorcode::ABORTED {
+                return; // (a frame's, or stopped: another address asked for, a download)
+            }
+            let code = format!("{error_code:?}");
+            push(&self.shared, json!({ "error": { "code": code, "text": error_text.map(|t| t.to_string()).unwrap_or_default(), "url": failed_url.map(|u| u.to_string()).unwrap_or_default() } }));
+        }
+    }
+}
+
+wrap_find_handler! {
+    pub struct Finds {
+        shared: Shared,
+    }
+
+    impl FindHandler {
+        fn on_find_result(&self, _browser: Option<&mut Browser>, _identifier: ::std::os::raw::c_int, count: ::std::os::raw::c_int, _selection_rect: Option<&Rect>, active_match_ordinal: ::std::os::raw::c_int, final_update: ::std::os::raw::c_int) {
+            push(&self.shared, json!({ "found": { "count": count, "active": active_match_ordinal, "final": final_update != 0 } }));
+        }
+    }
+}
+
+wrap_jsdialog_handler! {
+    pub struct JsDialogs {
+        shared: Shared,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(&self, _browser: Option<&mut Browser>, origin_url: Option<&CefString>, dialog_type: JsdialogType, message_text: Option<&CefString>, default_prompt_text: Option<&CefString>, callback: Option<&mut JsdialogCallback>, _suppress_message: Option<&mut ::std::os::raw::c_int>) -> ::std::os::raw::c_int {
+            let Some(callback) = callback else { return 0 };
+            let kind = match dialog_type {
+                JsdialogType::CONFIRM => "confirm",
+                JsdialogType::PROMPT => "prompt",
+                _ => "alert",
+            };
+            let mut s = self.shared.state.borrow_mut();
+            let Some(web) = &mut s.web else { return 0 };
+            let id = web.next_id();
+            web.dialogs.insert(id, callback.clone());
+            web.events.push(json!({ "dialog": { "id": id, "type": kind, "message": message_text.map(|t| t.to_string()).unwrap_or_default(), "value": default_prompt_text.map(|t| t.to_string()).unwrap_or_default(), "origin": origin_url.map(|t| t.to_string()).unwrap_or_default() } }));
+            1
+        }
+
+        // "Leave the page?": it's left (the app asks, if it wants to).
+        fn on_before_unload_dialog(&self, _browser: Option<&mut Browser>, _message_text: Option<&CefString>, _is_reload: ::std::os::raw::c_int, callback: Option<&mut JsdialogCallback>) -> ::std::os::raw::c_int {
+            if let Some(callback) = callback {
+                callback.cont(1, None);
+            }
+            1
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                web.dialogs.clear();
+            }
+        }
+    }
+}
+
+wrap_download_handler! {
+    pub struct Downloads {
+        shared: Shared,
+    }
+
+    impl DownloadHandler {
+        fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>, _request_method: Option<&CefString>) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(&self, _browser: Option<&mut Browser>, download_item: Option<&mut DownloadItem>, suggested_name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> ::std::os::raw::c_int {
+            let (Some(item), Some(callback)) = (download_item, callback) else { return 0 };
+            let dir = self.shared.state.borrow().web.as_ref().and_then(|w| w.downloads_dir.clone()).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads"));
+            let _ = std::fs::create_dir_all(&dir);
+            let name = suggested_name.map(|n| n.to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "download".into());
+            let name: String = name.chars().map(|c| if c == '/' || c == '\0' { '_' } else { c }).collect();
+            let path = unique(&dir, &name);
+            callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
+            push(&self.shared, json!({ "download": { "id": item.id(), "url": CefString::from(&item.url()).to_string(), "name": path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "path": path.to_string_lossy(), "received": 0, "total": item.total_bytes(), "speed": 0, "state": "started" } }));
+            1
+        }
+
+        fn on_download_updated(&self, _browser: Option<&mut Browser>, download_item: Option<&mut DownloadItem>, callback: Option<&mut DownloadItemCallback>) {
+            let Some(item) = download_item else { return };
+            let id = item.id();
+            let state = if item.is_complete() == 1 {
+                "complete"
+            } else if item.is_canceled() == 1 {
+                "canceled"
+            } else if item.is_interrupted() == 1 {
+                "interrupted"
+            } else if item.is_paused() == 1 {
+                "paused"
+            } else {
+                "progress"
+            };
+            let path = CefString::from(&item.full_path()).to_string();
+            let mut s = self.shared.state.borrow_mut();
+            let Some(web) = &mut s.web else { return };
+            if let Some(callback) = callback {
+                web.downloads.insert(id, callback.clone());
+            }
+            if state != "progress" && state != "paused" {
+                web.downloads.remove(&id);
+            }
+            // (Progress four times a second at most; a change of state at once.)
+            let now = Instant::now();
+            if let Some((at, last)) = web.told.get(&id)
+                && last == state
+                && state == "progress"
+                && now - *at < Duration::from_millis(250)
+            {
+                return;
+            }
+            web.told.insert(id, (now, state.to_string()));
+            web.events.push(json!({ "download": { "id": id, "url": CefString::from(&item.url()).to_string(), "name": Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "path": path, "received": item.received_bytes(), "total": item.total_bytes(), "speed": item.current_speed(), "state": state } }));
+        }
+    }
+}
+
+// `name` in `dir`, or "name (2).ext"... if it's there already.
+fn unique(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+wrap_pdf_print_callback! {
+    struct Printed {
+        shared: Shared,
+    }
+
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(&self, path: Option<&CefString>, ok: ::std::os::raw::c_int) {
+            push(&self.shared, json!({ "pdf": { "path": path.map(|p| p.to_string()).unwrap_or_default(), "ok": ok == 1 } }));
+        }
+    }
+}
+
+/// A view's context menu (CEF's own has nothing: the app's page shows one).
+pub fn context_menu(shared: &Shared, params: &ContextMenuParams) {
+    let s = |v: CefStringUserfree| CefString::from(&v).to_string();
+    let media = match params.media_type() {
+        ContextMenuMediaType::IMAGE => "image",
+        ContextMenuMediaType::VIDEO => "video",
+        ContextMenuMediaType::AUDIO => "audio",
+        ContextMenuMediaType::CANVAS => "canvas",
+        _ => "",
+    };
+    push(shared, json!({ "menu": { "x": params.xcoord(), "y": params.ycoord(), "link": s(params.link_url()), "src": s(params.source_url()), "media": media, "selection": s(params.selection_text()), "editable": params.is_editable() == 1, "page": s(params.page_url()), "frame": s(params.frame_url()), "title": s(params.title_text()) } }));
+}
+
+/// A view's page's file dialog: the app's to answer ("files").
+pub fn file_dialog(shared: &Shared, mode: FileDialogMode, accept: Vec<String>, callback: &FileDialogCallback) {
+    let mode = match mode {
+        FileDialogMode::OPEN_MULTIPLE => "multiple",
+        FileDialogMode::OPEN_FOLDER => "folder",
+        FileDialogMode::SAVE => "save",
+        _ => "open",
+    };
+    let mut s = shared.state.borrow_mut();
+    let Some(web) = &mut s.web else { return };
+    let id = web.next_id();
+    web.file_dialogs.insert(id, callback.clone());
+    web.events.push(json!({ "files": { "id": id, "mode": mode, "accept": accept } }));
+}
+
+/// The app page's message to a view: done to it.
+pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
+    let Some(browser) = browser else { return };
+    let host = browser.host();
+    let frame = browser.main_frame();
+    let str_of = |k: &str| m.get(k).and_then(Value::as_str);
+    if let Some(url) = str_of("go") {
+        if let Some(f) = &frame {
+            f.load_url(Some(&url.into()));
+        }
+    }
+    if m.get("back").is_some() {
+        browser.go_back();
+    }
+    if m.get("forward").is_some() {
+        browser.go_forward();
+    }
+    if let Some(r) = m.get("reload") {
+        if r.as_bool() == Some(true) { browser.reload_ignore_cache() } else { browser.reload() }
+    }
+    if m.get("stop").is_some() {
+        browser.stop_load();
+    }
+    if let (Some(z), Some(h)) = (m.get("zoom").and_then(Value::as_f64), &host) {
+        h.set_zoom_level(z);
+    }
+    if let (Some(f), Some(h)) = (m.get("find"), &host) {
+        let text = f.get("text").and_then(Value::as_str).unwrap_or("");
+        let b = |k: &str, d: bool| f.get(k).and_then(Value::as_bool).unwrap_or(d) as i32;
+        if text.is_empty() {
+            h.stop_finding(1);
+        } else {
+            h.find(Some(&text.into()), b("forward", true), b("matchCase", false), b("next", false));
+        }
+    }
+    if let (Some(_), Some(h)) = (m.get("findStop"), &host) {
+        h.stop_finding(1);
+    }
+    if let (Some(what), Some(f)) = (str_of("edit"), &frame) {
+        match what {
+            "undo" => f.undo(),
+            "redo" => f.redo(),
+            "cut" => f.cut(),
+            "copy" => f.copy(),
+            "paste" => f.paste(),
+            "selectAll" => f.select_all(),
+            _ => {}
+        }
+    }
+    if let Some(d) = m.get("dialog") {
+        let id = d.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let callback = shared.state.borrow_mut().web.as_mut().and_then(|w| w.dialogs.remove(&id));
+        if let Some(cb) = callback {
+            let text = d.get("text").and_then(Value::as_str).unwrap_or("");
+            cb.cont(d.get("ok").and_then(Value::as_bool).unwrap_or(false) as i32, Some(&text.into()));
+        }
+    }
+    if let Some(d) = m.get("files") {
+        let id = d.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let callback = shared.state.borrow_mut().web.as_mut().and_then(|w| w.file_dialogs.remove(&id));
+        if let Some(cb) = callback {
+            let paths: Vec<String> = d.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            crate::browser::give_files(&cb, &paths);
+        }
+    }
+    if let (Some(url), Some(h)) = (str_of("download"), &host) {
+        h.start_download(Some(&url.into()));
+    }
+    if let Some(d) = m.get("downloadControl") {
+        let id = d.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let callback = shared.state.borrow().web.as_ref().and_then(|w| w.downloads.get(&id).cloned());
+        if let Some(cb) = callback {
+            match d.get("action").and_then(Value::as_str) {
+                Some("cancel") => cb.cancel(),
+                Some("pause") => cb.pause(),
+                Some("resume") => cb.resume(),
+                _ => {}
+            }
+        }
+    }
+    if let (Some(path), Some(h)) = (str_of("pdf"), &host) {
+        let settings = PdfPrintSettings { print_background: 1, ..Default::default() };
+        h.print_to_pdf(Some(&path.into()), Some(&settings), Some(&mut Printed::new(shared.clone())));
+    }
+    if let (Some(mute), Some(h)) = (m.get("mute").and_then(Value::as_bool), &host) {
+        h.set_audio_muted(mute as i32);
+    }
+    if let Some(keys) = m.get("keys") {
+        set_keys(shared, keys);
+    }
+    if let (Some(_), Some(h)) = (m.get("devtools"), &host) {
+        let info = WindowInfo { runtime_style: RuntimeStyle::ALLOY, ..Default::default() };
+        h.show_dev_tools(Some(&info), None, None, None);
+    }
+}
+
+/// The keys the app's page keeps while the view has the keyboard ("Ctrl+L"...).
+pub fn set_keys(shared: &Shared, keys: &Value) {
+    if let Some(web) = &mut shared.state.borrow_mut().web {
+        web.keys = keys.as_array().map(|a| a.iter().filter_map(|k| k.as_str()).map(normal_key).collect()).unwrap_or_default();
+    }
+}
+
+/// A key's name as views' keys are matched: modifiers in one order (Ctrl, Alt, Shift,
+/// Super), a letter in upper case ("ctrl+shift+t" -> "Ctrl+Shift+T").
+pub fn normal_key(combo: &str) -> String {
+    let parts: Vec<&str> = if combo.len() > 1 && combo.ends_with("++") { combo[..combo.len() - 2].split('+').filter(|p| !p.is_empty()).chain(["+"]).collect() } else { combo.split('+').collect() };
+    let (mods, key) = parts.split_at(parts.len().saturating_sub(1));
+    let has = |m: &str| mods.iter().any(|p| p.eq_ignore_ascii_case(m));
+    let mut out = String::new();
+    for (name, alias) in [("Ctrl", "Control"), ("Alt", "Alt"), ("Shift", "Shift"), ("Super", "Meta")] {
+        if has(name) || has(alias) {
+            out.push_str(name);
+            out.push('+');
+        }
+    }
+    let key = key.first().copied().unwrap_or("");
+    if key.chars().count() == 1 { out.push_str(&key.to_uppercase()) } else { out.push_str(key) }
+    out
+}
