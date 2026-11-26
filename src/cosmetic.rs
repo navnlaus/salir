@@ -2,7 +2,7 @@
 //! page process: browser.rs's on_context_created): scriptlets (uBlock Origin's way of
 //! changing what a page does: a YouTube player's response with its ads taken out) and
 //! elements hidden (a stylesheet of the site's selectors). From a JSON file the app makes
-//! (web.rs's "cosmetic" option, its path given to page processes as --salir-cosmetic):
+//! (web.rs's "cosmetic" option, its path given to the page's process with each page: extra_info):
 //!
 //!   { "code": {name: source},          a scriptlet's functions (and its helpers'), by name
 //!     "deps": {name: [name]},          the helpers each needs

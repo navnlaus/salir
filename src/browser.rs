@@ -156,23 +156,14 @@ wrap_browser_process_handler! {
             crate::app::schedule_pump(delay_ms);
         }
 
-        // A page process: where web pages' scriptlets and hidden elements are (cosmetic.rs).
-        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
-            let Some(cl) = command_line else { return };
-            if let Some(path) = crate::web::cosmetic_path() {
-                cl.append_switch_with_value(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
-            }
-            if crate::web::mpv_video() {
-                cl.append_switch(Some(&crate::mpvvideo::SWITCH.into()));
-            }
-        }
     }
 }
 
 // In a page's process: window.salir, its native half a function that sends a process message.
 // Not in a web view's (web.rs): a web page's, not the app's (marked so as it's made: extra_info).
 thread_local! {
-    static WEB_PAGES: RefCell<std::collections::HashSet<i32>> = RefCell::new(Default::default());
+    // Web views' pages in this process: by browser, their cosmetic file and whether mpv plays their video.
+    static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, bool)>> = RefCell::new(Default::default());
 }
 
 wrap_render_process_handler! {
@@ -182,7 +173,9 @@ wrap_render_process_handler! {
         fn on_browser_created(&self, browser: Option<&mut Browser>, extra_info: Option<&mut DictionaryValue>) {
             let (Some(browser), Some(extra)) = (browser, extra_info) else { return };
             if extra.bool(Some(&crate::web::WEB_MARK.into())) == 1 {
-                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier()));
+                let cosmetic = CefString::from(&extra.string(Some(&crate::cosmetic::SWITCH.into()))).to_string();
+                let mpv = extra.bool(Some(&crate::mpvvideo::SWITCH.into())) == 1;
+                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), mpv)));
             }
         }
 
@@ -214,13 +207,14 @@ wrap_render_process_handler! {
         }
 
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
-            if browser.is_none_or(|b| WEB_PAGES.with(|w| w.borrow().contains(&b.identifier()))) {
+            let web = browser.as_ref().and_then(|b| WEB_PAGES.with(|w| w.borrow().get(&b.identifier()).cloned()));
+            if browser.is_none() || web.is_some() {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
-                let path = command_line_get_global().map(|c| CefString::from(&c.switch_value(Some(&crate::cosmetic::SWITCH.into()))).to_string()).filter(|p| !p.is_empty());
+                let (path, mpv) = web.unwrap_or_default();
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let Some(context) = context else { return };
                 // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
-                if command_line_get_global().is_some_and(|c| c.has_switch(Some(&crate::mpvvideo::SWITCH.into())) == 1) {
+                if mpv {
                     crate::mpvvideo::install(context);
                 }
                 // Do Not Track and Global Privacy Control, as the headers say (web.rs).

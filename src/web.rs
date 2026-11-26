@@ -258,10 +258,16 @@ pub fn popup(opener: &Shared, url: &str, disposition: WindowOpenDisposition) -> 
     shared
 }
 
-/// What's passed to a view's page's process: it's a web page (no window.salir there).
+/// What's passed to a view's page's process with it: it's a web page (no window.salir there), where
+/// its scriptlets are, whether mpv plays its video. (With the page, not on the process's command
+/// line: a process Chromium started before, a spare one, would have none of it.)
 pub fn extra_info() -> Option<DictionaryValue> {
     let d = dictionary_value_create()?;
     d.set_bool(Some(&WEB_MARK.into()), 1);
+    if let Some(path) = cosmetic_path() {
+        d.set_string(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
+    }
+    d.set_bool(Some(&crate::mpvvideo::SWITCH.into()), mpv_video() as i32);
     Some(d)
 }
 
@@ -309,7 +315,7 @@ pub fn set_filters(path: &Path) {
 }
 
 /// The file of what pages are given as they start (cosmetic.rs), for page processes started from
-/// now on (browser.rs: on_before_child_process_launch).
+/// now on (web::extra_info: with each page).
 pub fn set_cosmetic(path: &str) {
     *COSMETIC.write().unwrap() = Some(path.to_string());
 }
