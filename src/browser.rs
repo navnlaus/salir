@@ -124,6 +124,10 @@ wrap_app! {
             command_line.append_switch_with_value(Some(&name), Some(&all.as_str().into()));
             // And whatever else asks the component updater for something: its server's nowhere.
             command_line.append_switch_with_value(Some(&"component-updater".into()), Some(&"url-source=http://127.0.0.1:9/".into()));
+            // Cookies (and saved passwords) encrypted with Chromium's own key, not one from the
+            // desktop's keyring: one that isn't open yet as salir starts (after a reboot) would
+            // leave every cookie unreadable, every site logged out.
+            command_line.append_switch_with_value(Some(&"password-store".into()), Some(&"basic".into()));
             // SALIR_CHROMIUM_FLAGS="name=value name": Chromium's own switches, passed on.
             for switch in std::env::var("SALIR_CHROMIUM_FLAGS").unwrap_or_default().split_whitespace() {
                 let switch = switch.trim_start_matches('-');
@@ -184,12 +188,37 @@ wrap_render_process_handler! {
             }
         }
 
+        // A web page's selection asked for (web.rs: copy, cut): its text sent back.
+        fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
+            let (Some(frame), Some(message)) = (frame, message) else { return 0 };
+            if CefString::from(&message.name()).to_string() != crate::web::COPY {
+                return 0;
+            }
+            let cut = message.argument_list().is_some_and(|a| a.bool(0) == 1);
+            let Some(context) = frame.v8_context() else { return 1 };
+            let code = format!("(() => {{ const a = document.activeElement; let t; if (a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && typeof a.selectionStart === 'number') t = a.value.slice(a.selectionStart, a.selectionEnd); else t = String(getSelection()); if ({cut} && t) document.execCommand('delete'); return t; }})()");
+            let (mut retval, mut exception) = (None, None);
+            context.eval(Some(&code.as_str().into()), Some(&"salir://copy.js".into()), 1, Some(&mut retval), Some(&mut exception));
+            let text = retval.map(|v| CefString::from(&v.string_value()).to_string()).unwrap_or_default();
+            if let Some(mut reply) = process_message_create(Some(&crate::web::COPIED.into())) {
+                if let Some(args) = reply.argument_list() {
+                    args.set_string(0, Some(&text.as_str().into()));
+                }
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut reply));
+            }
+            1
+        }
+
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             if browser.is_none_or(|b| WEB_PAGES.with(|w| w.borrow().contains(&b.identifier()))) {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
                 let path = command_line_get_global().map(|c| CefString::from(&c.switch_value(Some(&crate::cosmetic::SWITCH.into()))).to_string()).filter(|p| !p.is_empty());
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
-                if let (Some(path), Some(context)) = (path, context)
+                let Some(context) = context else { return };
+                // Do Not Track and Global Privacy Control, as the headers say (web.rs).
+                let (mut retval, mut exception) = (None, None);
+                context.eval(Some(&crate::web::PRIVACY_JS.into()), Some(&"salir://privacy.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                if let Some(path) = path
                     && let Some(code) = crate::cosmetic::script_for(&path, &url)
                 {
                     let (mut retval, mut exception) = (None, None);
@@ -506,6 +535,9 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 self.shared.state.borrow_mut().browser = Some(browser.clone());
+                if self.shared.state.borrow().web.is_some() {
+                    crate::web::created(&self.shared, browser);
+                }
                 // (Its size may have been set before it was made: a web view's, as its element came.)
                 if let Some(h) = browser.host() {
                     h.was_resized();
@@ -671,6 +703,13 @@ wrap_client! {
 
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::COPIED {
+                let text = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
+                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                    web.events.push(serde_json::json!({ "copied": text }));
+                }
+                return 1;
+            }
             if self.web.is_some() || CefString::from(&message.name()).to_string() != MESSAGE { // (a web page has no window.salir: not its)
                 return 0;
             }
@@ -766,6 +805,11 @@ impl Page {
 
     /// A web view (web.rs): a web page at `url`, in profile `context`, off screen.
     pub fn open_web(shared: &Shared, url: &str, context: Option<RequestContext>) -> Option<Page> {
+        // (Made blank: its address loaded once it's been given its identity: web::created.)
+        if let Some(web) = &mut shared.state.borrow_mut().web {
+            web.start = Some(url.to_string());
+        }
+        let url = "about:blank";
         let settings = BrowserSettings { windowless_frame_rate: 60, background_color: WEB_BACKGROUND, ..Default::default() };
         let window_info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: shared_textures() as _, ..Default::default() };
         let mut extra = crate::web::extra_info();

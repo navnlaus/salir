@@ -121,7 +121,13 @@ its (a sign-in's popup answers it), shown when a web view adopts it
 hosts file whose requests are refused; `filters`: a filter list (EasyList's, uBlock
 Origin's syntax) whose network rules refuse requests (Brave's engine, adblock-rust);
 `cosmetic`: a JSON file of scriptlets and hidden elements, by site, given to each web page
-before its own scripts run ([src/cosmetic.rs](src/cosmetic.rs)). [src/web.rs](src/web.rs)
+before its own scripts run ([src/cosmetic.rs](src/cosmetic.rs)); `identity`: what web views
+say they are (DevTools' `Emulation.setUserAgentOverride` params: the User-Agent, client hints,
+navigator's, alike; a view is made blank, given it, then its address). Web views send
+`DNT: 1` and `Sec-GPC: 1`, refuse third parties' cookies and show WebRTC the public address
+only; their cookies are written to disk as pages load (and every 30 s); copy, cut and paste
+are the app's (`{copy}` → `{copied: text}`, `{paste: text}`), Chromium's clipboard not
+reaching the desktop's. salir closes as its windows' close buttons would on SIGTERM. [src/web.rs](src/web.rs)
 has the rest.
 
 And messages with the app:

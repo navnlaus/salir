@@ -12,6 +12,8 @@ publish = false
 cef = { version = "=154.5.0", default-features = false, features = ["dox"] }
 # Web views' ad blocking: Brave's engine (its lists' rules: EasyList's, uBlock Origin's). Not
 # "single-thread": requests are checked on CEF's IO thread.
+# A signal's handler (SIGTERM: closed as the window's close button would, the profile saved).
+libc = "0.2"
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 wgpu = "30"
 winit = "0.30"

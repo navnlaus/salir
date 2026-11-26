@@ -60,11 +60,12 @@ use std::time::{Duration, Instant};
 pub struct WebState {
     /// What's happened in it, to tell the app's page.
     pub events: Vec<Value>,
+    /// Its address, loaded once it's made (it's made blank: created()).
+    pub start: Option<String>,
     pub keys: HashSet<String>,
     pub downloads_dir: Option<PathBuf>,
     pub(crate) dialogs: HashMap<u64, JsdialogCallback>,
     pub(crate) file_dialogs: HashMap<u64, FileDialogCallback>,
-    pub(crate) downloads: HashMap<u32, DownloadItemCallback>,
     // Each download's last told: when, and in what state (progress told 4 times a second at most).
     told: HashMap<u32, (Instant, String)>,
     next: u64,
@@ -85,7 +86,96 @@ fn push(shared: &Shared, event: Value) {
 
 // ---------------------------------------------------------------- profiles
 
+pub const COPY: &str = "salir-copy";
+pub const COPIED: &str = "salir-copied";
+
+/// In every web page before its own scripts: navigator.doNotTrack, globalPrivacyControl (the headers' DNT, Sec-GPC).
+pub const PRIVACY_JS: &str = "(() => { try { const d = (o, k, v) => Object.defineProperty(o, k, { get: () => v, configurable: true }); d(Navigator.prototype, 'doNotTrack', '1'); d(Navigator.prototype, 'globalPrivacyControl', true); } catch (e) {} })();";
+
+// What web views say they are (the app's: Chrome's DevTools Emulation.setUserAgentOverride's params,
+// the User-Agent header, its client hints and navigator's with it), every view's.
+static IDENTITY: RwLock<Option<Value>> = RwLock::new(None);
+
+pub fn set_identity(params: Value) {
+    *IDENTITY.write().unwrap() = Some(params);
+}
+
+/// A web view made: its identity, its profile's privacy settings, then its address (made blank for this).
+pub fn created(shared: &Shared, browser: &Browser) {
+    if let Some(h) = browser.host() {
+        if let Some(params) = IDENTITY.read().unwrap().clone() {
+            let message = json!({ "id": 1, "method": "Emulation.setUserAgentOverride", "params": params }).to_string();
+            h.send_dev_tools_message(Some(message.as_bytes()));
+        }
+        if let Some(ctx) = h.request_context() {
+            privacy_prefs(&ctx);
+        }
+    }
+    let start = shared.state.borrow_mut().web.as_mut().and_then(|w| w.start.take());
+    if let (Some(url), Some(frame)) = (start, browser.main_frame()) {
+        frame.load_url(Some(&url.as_str().into()));
+    }
+}
+
+// A profile's: Do Not Track; third parties' cookies refused; WebRTC by the public address only
+// (not the machine's local ones); English (US) asked for, as most do.
+fn privacy_prefs(ctx: &RequestContext) {
+    let set = |name: &str, v: Option<cef::Value>| {
+        let (Some(mut v), name) = (v, CefString::from(name)) else { return };
+        let mut error = CefString::default();
+        if ctx.can_set_preference(Some(&name)) == 1 && ctx.set_preference(Some(&name), Some(&mut v), Some(&mut error)) != 1 {
+            trace!("preference {name}: {error}");
+        }
+    };
+    let b = |x: bool| value_create().inspect(|v| { v.set_bool(x as i32); });
+    let i = |x: i32| value_create().inspect(|v| { v.set_int(x); });
+    let s = |x: &str| value_create().inspect(|v| { v.set_string(Some(&x.into())); });
+    set("enable_do_not_track", b(true));
+    set("profile.cookie_controls_mode", i(1));
+    set("profile.block_third_party_cookies", b(true));
+    set("webrtc.ip_handling_policy", s("default_public_interface_only"));
+    set("intl.accept_languages", s("en-US,en"));
+}
+
 thread_local! {
+    static FLUSH_AT: RefCell<Option<Instant>> = const { RefCell::new(None) };
+}
+
+/// Cookies written to disk in a moment (pages loading one after another: once).
+pub fn flush_soon() {
+    FLUSH_AT.with(|f| {
+        f.borrow_mut().get_or_insert(Instant::now() + Duration::from_secs(2));
+    });
+}
+
+/// Cookies written if it's time (app.rs: every turn): soon after a page loaded, and every 30 s.
+pub fn flush_if_due() {
+    thread_local! {
+        static LAST: RefCell<Instant> = RefCell::new(Instant::now());
+    }
+    let now = Instant::now();
+    let due = FLUSH_AT.with(|f| f.borrow().is_some_and(|at| at <= now)) || LAST.with(|l| now - *l.borrow() > Duration::from_secs(30));
+    if due {
+        FLUSH_AT.with(|f| *f.borrow_mut() = None);
+        LAST.with(|l| *l.borrow_mut() = now);
+        flush_cookies();
+    }
+}
+
+/// Every profile's cookies written to disk now (else Chromium writes them every 30 s or so, and a
+/// login just made is gone with a power cut, a shutdown that doesn't wait).
+pub fn flush_cookies() {
+    CONTEXTS.with(|c| {
+        for ctx in c.borrow().values() {
+            if let Some(m) = ctx.cookie_manager(None) {
+                m.flush_store(None);
+            }
+        }
+    });
+}
+
+thread_local! {
+    static DOWNLOADS: RefCell<HashMap<u32, DownloadItemCallback>> = RefCell::new(HashMap::new());
     static CONTEXTS: RefCell<HashMap<String, RequestContext>> = RefCell::new(HashMap::new());
     // Pages views opened (window.open, a link to a new tab), till a view adopts them: by id,
     // with when they came (closed if none does soon).
@@ -313,6 +403,8 @@ wrap_resource_request_handler! {
         // (On CEF's IO thread: the list is shared, read-locked.)
         fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
             let Some(request) = request else { return ReturnValue::CONTINUE };
+            request.set_header_by_name(Some(&"DNT".into()), Some(&"1".into()), 1);
+            request.set_header_by_name(Some(&"Sec-GPC".into()), Some(&"1".into()), 1);
             if request.resource_type() == ResourceType::MAIN_FRAME {
                 return ReturnValue::CONTINUE; // (a page asked for itself: shown, whatever it is)
             }
@@ -332,9 +424,9 @@ wrap_resource_request_handler! {
     }
 }
 
-/// Requests' handler for views: the blocklist's and the filters', once there are either.
+/// Requests' handler for views: their privacy headers, the blocklist's and the filters' refusals.
 pub fn request_handler() -> Option<ResourceRequestHandler> {
-    (BLOCKLIST.read().unwrap().is_some() || FILTERS.read().unwrap().is_some()).then(Blocker::new)
+    Some(Blocker::new())
 }
 
 // ---------------------------------------------------------------- handlers
@@ -346,6 +438,9 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: ::std::os::raw::c_int, can_go_back: ::std::os::raw::c_int, can_go_forward: ::std::os::raw::c_int) {
+            if is_loading == 0 {
+                flush_soon(); // (a login's cookies: on disk, not only in memory)
+            }
             push(&self.shared, json!({ "loading": is_loading != 0, "back": can_go_back != 0, "forward": can_go_forward != 0 }));
         }
 
@@ -445,14 +540,18 @@ wrap_download_handler! {
                 "progress"
             };
             let path = CefString::from(&item.full_path()).to_string();
+            // (Its controls every view's: a download started in one tab, stopped from another.)
+            DOWNLOADS.with(|d| {
+                let mut d = d.borrow_mut();
+                if let Some(callback) = callback {
+                    d.insert(id, callback.clone());
+                }
+                if state != "progress" && state != "paused" {
+                    d.remove(&id);
+                }
+            });
             let mut s = self.shared.state.borrow_mut();
             let Some(web) = &mut s.web else { return };
-            if let Some(callback) = callback {
-                web.downloads.insert(id, callback.clone());
-            }
-            if state != "progress" && state != "paused" {
-                web.downloads.remove(&id);
-            }
             // (Progress four times a second at most; a change of state at once.)
             let now = Instant::now();
             if let Some((at, last)) = web.told.get(&id)
@@ -591,7 +690,7 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(d) = m.get("downloadControl") {
         let id = d.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let callback = shared.state.borrow().web.as_ref().and_then(|w| w.downloads.get(&id).cloned());
+        let callback = DOWNLOADS.with(|d| d.borrow().get(&id).cloned());
         if let Some(cb) = callback {
             match d.get("action").and_then(Value::as_str) {
                 Some("cancel") => cb.cancel(),
@@ -610,6 +709,20 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(keys) = m.get("keys") {
         set_keys(shared, keys);
+    }
+    // Copy, cut: the page's selection, read in its process (browser.rs), comes back as {copied}.
+    if m.get("copy").is_some()
+        && let Some(f) = browser.focused_frame().or_else(|| browser.main_frame())
+        && let Some(mut msg) = process_message_create(Some(&COPY.into()))
+    {
+        if let Some(args) = msg.argument_list() {
+            args.set_bool(0, m.get("cut").and_then(Value::as_bool).unwrap_or(false) as i32);
+        }
+        f.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+    }
+    // Paste: the text typed in where the page's caret is (the desktop's clipboard is the app's to read).
+    if let (Some(text), Some(h)) = (str_of("paste"), &host) {
+        h.ime_commit_text(Some(&text.into()), Some(&Range { from: u32::MAX, to: u32::MAX }), 0);
     }
     if let (Some(_), Some(h)) = (m.get("devtools"), &host) {
         let info = WindowInfo { runtime_style: RuntimeStyle::ALLOY, ..Default::default() };

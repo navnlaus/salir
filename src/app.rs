@@ -29,6 +29,13 @@ macro_rules! trace {
 }
 pub(crate) static TRACE: OnceLock<bool> = OnceLock::new();
 
+// SIGTERM, SIGHUP, SIGINT came (the handler's only to note it: about_to_wait closes, a turn later).
+static TERMINATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn terminated(_: libc::c_int) {
+    TERMINATED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub enum Event {
     /// CEF asked for its work to be done (schedule_pump).
     Pump,
@@ -76,6 +83,10 @@ pub fn run(salir: Salir) -> std::process::ExitCode {
         return std::process::ExitCode::from(code.clamp(0, 255) as u8);
     }
     let cache = salir.data.clone().unwrap_or_else(|| std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")).join(&salir.name));
+    // (This process's alone: CEF's others, started with exec, have the default again.)
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        unsafe { libc::signal(sig, terminated as *const () as libc::sighandler_t) };
+    }
     if !browser::start(&cache) {
         eprintln!("salir: CEF didn't start");
         return std::process::ExitCode::FAILURE;
@@ -601,6 +612,9 @@ impl App {
             }
             if let Some(path) = opt("cosmetic") {
                 crate::web::set_cosmetic(path);
+            }
+            if let Some(identity) = options.get("identity").filter(|v| v.is_object()) {
+                crate::web::set_identity(identity.clone());
             }
             let adopt = options.get("adopt").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
             let (page, shared) = match adopt {
@@ -1319,6 +1333,13 @@ impl ApplicationHandler<Event> for App {
         let gpu = self.gpu.clone();
         let mut settle = None::<Instant>;
         crate::web::close_unadopted();
+        crate::web::flush_if_due();
+        // SIGTERM (a shutdown, a logout): closed as if every window's close button was pressed.
+        if TERMINATED.load(std::sync::atomic::Ordering::Relaxed) && !self.quitting {
+            trace!("terminated: closing");
+            crate::web::flush_cookies();
+            self.quit();
+        }
         for w in self.windows.values_mut() {
             let webs = w.embeds.iter().filter_map(|e| if let Imp::Web { shared, .. } = &e.imp { Some(shared.clone()) } else { None });
             for shared in std::iter::once(w.shared.clone()).chain(webs) {
