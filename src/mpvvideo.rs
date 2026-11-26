@@ -169,6 +169,10 @@ fn create(url: &str, referrer: &str, agent: &str) -> Option<i32> {
         if !agent.is_empty() {
             opt("user-agent", agent);
         }
+        // SALIR_MPV_AO=null: no sound (tests).
+        if let Ok(ao) = std::env::var("SALIR_MPV_AO") {
+            opt("ao", &ao);
+        }
         if !referrer.is_empty() {
             opt("referrer", referrer);
         }

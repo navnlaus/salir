@@ -8,6 +8,16 @@
   delete globalThis.__salirMpv;
   if (!mpv || typeof MediaStreamTrackGenerator !== "function") return;
 
+  // Sites whose players feed the video in pieces (Media Source) in H.264 only, but give a <video>
+  // their HLS stream where there's no Media Source (as on an iPhone): none there, so they do.
+  if (/(^|\.)(twitch\.tv|kick\.com)$/.test(location.hostname)) {
+    for (const k of ["MediaSource", "ManagedMediaSource", "WebKitMediaSource", "MediaSourceHandle"]) {
+      try {
+        delete globalThis[k];
+      } catch { /* not there */ }
+    }
+  }
+
   const M = HTMLMediaElement.prototype;
   const native = { play: M.play, pause: M.pause, load: M.load, canPlayType: M.canPlayType };
   const nativeSrc = Object.getOwnPropertyDescriptor(M, "src");
