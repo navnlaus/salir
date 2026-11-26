@@ -20,6 +20,7 @@
 
   const M = HTMLMediaElement.prototype;
   const native = { play: M.play, pause: M.pause, load: M.load, canPlayType: M.canPlayType };
+  const nativeRVFC = M.requestVideoFrameCallback;
   const nativeSrc = Object.getOwnPropertyDescriptor(M, "src");
   const nativeSrcObject = Object.getOwnPropertyDescriptor(M, "srcObject");
   const nativeMuted = Object.getOwnPropertyDescriptor(M, "muted");
@@ -183,6 +184,43 @@
     p.fire("loadstart");
     if (el.autoplay || el.__salirWantsPlay) p.play();
 
+    // Stutters: a new frame later than the video's cadence on this screen allows (60 fps on 100 Hz:
+    // every 10 or 20 ms; 30, a frame held a refresh too long, is seen), each kept with what was behind:
+    // the page (refreshes it missed), mpv (its frame late, or dropped), the hand-over (frames rendered
+    // and never shown), Chromium's compositor (frames given and not presented).
+    const hk = { last: 0, seq: 0, page: 0, drops: 0, lost: 0, misses: 0, list: [] };
+    p.stutters = hk.list;
+    const stutter = (now, f) => {
+      const playing = !p.paused && !p.seeking && !p.waiting && p.ready >= 4;
+      if (hk.last && playing && p.cf > 1) {
+        const fd = 1000 / (p.cf * (p.rate || 1)), refresh = 1000 / (p.hz || 60), gap = now - hk.last;
+        if (p.v?.last) hk.page = Math.max(hk.page, now - p.v.last); // (this refresh's own gap too)
+        if (gap > fd + refresh * 1.2) {
+          const why = [];
+          if (hk.page > refresh * 1.5) why.push(`the page missed ${Math.round(hk.page / refresh) - 1} refresh${Math.round(hk.page / refresh) > 2 ? "es" : ""}`);
+          if (f.gap > fd * 1.5) why.push(`mpv's frame ${f.gap.toFixed(0)} ms after its last`);
+          if (f.seq - hk.seq > 1) why.push(`${f.seq - hk.seq - 1} rendered, never shown`);
+          const drops = p.drops ?? 0;
+          if (drops > hk.drops) why.push(`mpv dropped ${drops - hk.drops}`);
+          const lost = (p.written ?? 0) - (p.presented ?? p.written ?? 0);
+          if (lost - hk.lost > 1) why.push(`Chromium skipped ${lost - hk.lost - 1}`);
+          hk.lost = lost;
+          const e = { at: Date.now(), gap, why: why.join(", ") || "nothing behind that's measured" };
+          hk.list.push(e);
+          if (hk.list.length > 50) hk.list.shift();
+          if (p.debug) console.log(`STUTTER ${gap.toFixed(0)} ms: ${e.why} (frame ${f.gap.toFixed(0)} ms after the last, ${f.age.toFixed(0)} ms waiting; page gap ${hk.page.toFixed(0)} ms, asked ${hk.misses} times for none; t=${p.time.toFixed(1)})`);
+        }
+      }
+      hk.last = now, hk.seq = f.seq, hk.page = 0, hk.misses = 0, hk.drops = p.drops ?? 0;
+    };
+    // (Frames Chromium presented: its own count, the element's video frame callbacks.)
+    const presented = (t, md) => {
+      if (p.gone) return;
+      p.presented = md.presentedFrames;
+      nativeRVFC?.call(el, presented);
+    };
+    nativeRVFC?.call(el, presented);
+
     // Each screen refresh: the frame mpv rendered for the one before given to the element (a
     // refresh's pipeline, the same every time: no frame twice at one refresh, none missed), and mpv
     // told the screen refreshed (its display sync: the frame for this one rendered). True: a frame.
@@ -193,6 +231,8 @@
       if (!f) return false;
       p.fw = f.w;
       p.fh = f.h;
+      p.written = (p.written ?? 0) + 1;
+      stutter(t0, f);
       try {
         writer.write(new VideoFrame(f.data, { format: "RGBX", codedWidth: f.w, codedHeight: f.h, timestamp: Math.round(t0 * 1000), transfer: [f.data] })).catch(() => {});
       } catch { /* closed */ }
@@ -208,15 +248,17 @@
     // (Twitch's, loading) misses refreshes, and mpv told a slower screen drops frames to fit it.
     const vsync = (now, fresh) => {
       const v = (p.v ??= { ticks: 0, repeats: 0, since: now, last: 0, intervals: 0, gaps: [] });
-      if (v.last) v.intervals += now - v.last, v.ticks++, v.gaps.push(now - v.last);
+      if (v.last) v.intervals += now - v.last, v.ticks++, v.gaps.push(now - v.last), (hk.page = Math.max(hk.page, now - v.last));
       v.last = now;
       if (!fresh && !p.paused && !p.seeking && p.ready >= 4) v.repeats++;
+      if (!fresh) hk.misses++;
       if (now - v.since >= 1000 && v.ticks) {
         const gaps = v.gaps.sort((a, b) => a - b), page = 1000 / (v.intervals / v.ticks);
         const hz = 1000 / gaps[gaps.length >> 1];
         // (The sound delayed as much as the picture: the page's 1.5 refreshes; and a video frame more
         // where it's rendered on the GPU, read back a frame late.)
         const st = JSON.parse(mpv.stats(id) || "{}");
+        p.cf = Number(st["container-fps"]) || Number(st["estimated-vf-fps"]) || 0;
         const delay = 1.5 / hz + (st.gpu && Number(st["container-fps"]) > 1 ? 1 / Number(st["container-fps"]) : 0);
         if (!p.hz || Math.abs(hz - p.hz) > 0.5 || Math.abs(delay - (p.delay ?? 0)) > 0.002) {
           p.hz = hz;
@@ -255,6 +297,8 @@
     p.lastState = performance.now();
     const s = JSON.parse(mpv.state(p.id) || "null");
     if (!s) return;
+    p.drops = (num(s["frame-drop-count"]) || 0) + (num(s["decoder-frame-drop-count"]) || 0);
+    p.debug = !!s.debug;
     if (s.error && !p.error) {
       p.error = { code: 4, message: s.error, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 };
       return p.fire("error");
@@ -370,6 +414,9 @@
         const cf = Number(st["container-fps"]) || 0;
         const expected = p.fps && cf ? Math.max(0, Math.round(p.fps.page - cf * (Number(st.speed) || 1))) : 0;
         t += row("Smooth", p.fps ? `${p.fps.repeats} refreshes repeated a frame in the last second (${expected} expected: ${cf ? cf.toFixed(2) : "?"} fps on ${p.fps.hz.toFixed(1)} Hz), ${st.skipped ?? 0} frames never shown` : "–");
+        const recent = (p.stutters ?? []).filter((e) => Date.now() - e.at < 60000);
+        t += row("Stutters", `${recent.length} in the last minute${recent.length ? ", the latest:" : ""}`);
+        for (const e of recent.slice(-4).reverse()) t += row("", `  ${((Date.now() - e.at) / 1000).toFixed(0).padStart(3)} s ago  ${e.gap.toFixed(0).padStart(3)} ms  ${e.why}`);
         t += row("Page", `${p.fps ? p.fps.cost.toFixed(1) : "–"} ms a frame (max ${p.fps ? p.fps.maxCost.toFixed(1) : "–"}), the render thread's gaps up to ${Number(st.render_gap_ms || 0).toFixed(0)} ms`);
         t += row("Bitrate", `video ${kb(n("video-bitrate"))}, audio ${st["audio-codec-name"] ?? "?"} ${kb(n("audio-bitrate"))}`);
         t += row("Buffer", `${Number.isFinite(n("demuxer-cache-duration")) ? n("demuxer-cache-duration").toFixed(1) : "–"} s ahead, A/V ${Number.isFinite(n("avsync")) ? (n("avsync") * 1000).toFixed(0) : "–"} ms`);

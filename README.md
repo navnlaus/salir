@@ -138,7 +138,11 @@ of its own, as mpv's clock (the sound's) has it due, the page showing the newest
 refresh; mpv told the screen's rate (the page's usual time between refreshes: not slowed by a busy
 page's missed ones). mpv's state read on a thread of its own too (the page's never waits on mpv).
 A live stream's as browsers have it: its duration Infinity (Twitch's player paused one that
-had an end). `SALIR_MPV_GPU=0`: mpv's software renderer; `SALIR_MPV_SYNC=display`: paced by the
+had an end). Frames queued (3 at most) for the page, one taken each refresh: two rendered within one refresh both
+shown, not the first lost. The stats overlay lists the last minute's stutters (a new frame later
+than the video's cadence on the screen allows), each with what was behind: the page (refreshes
+it missed: its scripts busy), mpv (a frame late or dropped), frames never shown, Chromium's
+compositor (`SALIR_MPV_DEBUG=1`: each told the page's console too). `SALIR_MPV_GPU=0`: mpv's software renderer; `SALIR_MPV_SYNC=display`: paced by the
 page's refreshes instead (mpv's display sync), to compare. Off-screen pages (composited windows', web views') run at their screen's
 refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:
 the last right-clicked video's numbers over it (fps, drops, late frames, decoder, bitrate,

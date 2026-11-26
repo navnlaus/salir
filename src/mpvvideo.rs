@@ -171,7 +171,10 @@ struct Inner {
     last_tick: Option<std::time::Instant>,
     quit: bool,
     max: (i32, i32), // the element's size on screen (pixels): frames no bigger
-    latest: Option<(Vec<u8>, i32, i32)>, // the newest frame rendered, not yet taken (RGBX, tight)
+    // The frames rendered, not yet taken, oldest first (queue_len() at most: the oldest given up past it).
+    // (Not just the newest: two ready within one screen refresh, the page took the second, and the
+    // first, never shown, was a stutter: often at 1080p, where rendering's less even.)
+    queue: std::collections::VecDeque<Rendered>,
     spare: Vec<Vec<u8>>, // buffers to render into again
     posted: bool, // the page told of a frame (its task posted), not yet taken
     rendered: u64,
@@ -179,7 +182,6 @@ struct Inner {
     skipped: u64, // frames rendered and replaced before the page took them
     repeats: u64, // refreshes mpv repeated a frame at (display sync), not rendered again
     gpu: bool, // rendered on the GPU
-    ready_at: Option<std::time::Instant>, // when the newest frame was ready
     last_ready: Option<std::time::Instant>,
     max_render_gap_us: u64, // the longest time between two frames ready (since stats were last read)
     max_wait_us: u64, // the longest a frame waited for the page to take it
@@ -192,6 +194,22 @@ struct Inner {
 // mpv's handle, given to the render thread (its render context is made and used there).
 struct Handles(*mut c_void);
 unsafe impl Send for Handles {}
+
+// A frame rendered: RGBX, tight, w×h; its number, when it was ready, and the time since the one before.
+struct Rendered {
+    data: Vec<u8>,
+    w: i32,
+    h: i32,
+    seq: u64,
+    ready: std::time::Instant,
+    gap_us: u64,
+}
+
+// (SALIR_MPV_QUEUE: another length, to compare; 1, only the newest kept.)
+fn queue_len() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("SALIR_MPV_QUEUE").ok().and_then(|v| v.parse().ok()).unwrap_or(3).max(1))
+}
 
 struct Player {
     mpv: *mut c_void,
@@ -325,20 +343,21 @@ fn render_thread(id: i32, mpv: Handles, shared: Arc<Shared>, url: CString) {
             continue;
         };
         let mut i = shared.inner.lock().unwrap();
-        if let Some((old, _, _)) = i.latest.replace((buf, w, h)) {
-            i.skipped += 1;
-            if i.spare.len() < 3 {
-                i.spare.push(old);
-            }
-        }
         i.rendered += 1;
         i.render_us += started.elapsed().as_micros() as u64;
         let now = std::time::Instant::now();
-        if let Some(last) = i.last_ready {
-            i.max_render_gap_us = i.max_render_gap_us.max((now - last).as_micros() as u64);
+        let gap_us = i.last_ready.map_or(0, |last| (now - last).as_micros() as u64);
+        i.max_render_gap_us = i.max_render_gap_us.max(gap_us);
+        let seq = i.rendered;
+        i.queue.push_back(Rendered { data: buf, w, h, seq, ready: now, gap_us });
+        while i.queue.len() > queue_len() {
+            let old = i.queue.pop_front().unwrap();
+            i.skipped += 1;
+            if i.spare.len() < 4 {
+                i.spare.push(old.data);
+            }
         }
         i.last_ready = Some(now);
-        i.ready_at = Some(now);
         // The page told at once (not at its next animation frame: a frame a refresh late, now and then).
         if !std::mem::replace(&mut i.posted, true) {
             drop(i);
@@ -608,12 +627,15 @@ fn state_thread(mpv: Handles, shared: Arc<Shared>) {
             }
         }
         let mut out = serde_json::Map::new();
-        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle", "seekable"] {
+        for name in ["time-pos", "duration", "pause", "eof-reached", "dwidth", "dheight", "paused-for-cache", "seeking", "demuxer-cache-time", "core-idle", "seekable", "frame-drop-count", "decoder-frame-drop-count"] {
             if let Some(v) = get(l, mpv, name) {
                 out.insert(name.to_string(), serde_json::Value::String(v));
             }
         }
         out.insert("loaded".into(), loaded.into());
+        if std::env::var_os("SALIR_MPV_DEBUG").is_some() {
+            out.insert("debug".into(), true.into()); // (the page's console told of each stutter)
+        }
         if let Some(e) = &error {
             out.insert("error".into(), e.clone().into());
         }
@@ -764,18 +786,19 @@ fn frame(id: i32, max_w: i32, max_h: i32) -> Option<V8Value> {
     PLAYERS.with(|p| {
         let p = p.borrow();
         let pl = p.get(&id)?;
-        let (mut data, w, h) = {
+        let (Rendered { mut data, w, h, seq, gap_us, ready }, age_us) = {
             let mut i = pl.shared.inner.lock().unwrap();
             i.max = (max_w, max_h);
-            if let Some(at) = i.ready_at.take() {
-                i.max_wait_us = i.max_wait_us.max(at.elapsed().as_micros() as u64);
-            }
-            i.latest.take()?
+            let frame = i.queue.pop_front()?;
+            let age = frame.ready.elapsed().as_micros() as u64;
+            i.max_wait_us = i.max_wait_us.max(age);
+            (frame, age)
         };
+        let _ = ready;
         let buffer = v8_value_create_array_buffer_with_copy(data.as_mut_ptr(), data.len());
         {
             let mut i = pl.shared.inner.lock().unwrap();
-            if i.spare.len() < 3 {
+            if i.spare.len() < 4 {
                 i.spare.push(data);
             }
         }
@@ -784,6 +807,11 @@ fn frame(id: i32, max_w: i32, max_h: i32) -> Option<V8Value> {
         obj.set_value_bykey(Some(&"w".into()), v8_value_create_int(w).as_mut(), attr);
         obj.set_value_bykey(Some(&"h".into()), v8_value_create_int(h).as_mut(), attr);
         obj.set_value_bykey(Some(&"data".into()), buffer.clone().as_mut(), attr);
+        // (Its number, the time since the one before it was ready, its wait for the page: where a
+        // stutter came from.)
+        obj.set_value_bykey(Some(&"seq".into()), v8_value_create_double(seq as f64).as_mut(), attr);
+        obj.set_value_bykey(Some(&"gap".into()), v8_value_create_double(gap_us as f64 / 1000.0).as_mut(), attr);
+        obj.set_value_bykey(Some(&"age".into()), v8_value_create_double(age_us as f64 / 1000.0).as_mut(), attr);
         Some(obj)
     })
 }
@@ -821,6 +849,12 @@ fn command(id: i32, args: &[String]) -> bool {
         let Some(pl) = p.get(&id) else { return false };
         let c: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
         let ptrs: Vec<*const c_char> = c.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
+        // (A seek, another file: the frames queued before it not shown after.)
+        if args[0] != "frame-step" {
+            let mut i = pl.shared.inner.lock().unwrap();
+            let old: Vec<Rendered> = i.queue.drain(..).collect();
+            i.spare.extend(old.into_iter().map(|f| f.data).take(4));
+        }
         unsafe { (l.command)(pl.mpv, ptrs.as_ptr()) >= 0 }
     })
 }
