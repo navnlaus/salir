@@ -387,6 +387,10 @@ wrap_v8_handler! {
     }
 }
 
+/// CEF's buffers kept imported, a page's and its popup's: it draws into a few in turn (one shown,
+/// one being drawn, one waiting), and makes new ones now and then; those left behind let go.
+const IMPORTED_KEPT: usize = 8;
+
 // A scroll offset told this soon after a frame's painted is that frame's (on_scroll_offset_changed);
 // one no frame's followed this long, the last one's (app.rs: read_pages).
 const SCROLL_WITH_PAINT: std::time::Duration = std::time::Duration::from_millis(3);
@@ -423,6 +427,10 @@ pub struct PageState {
     pub error: Option<String>,
     /// CEF's buffers, as imported (it draws into a few, in turn): by the dmabuf's identity.
     pub(crate) imported: HashMap<u64, Layer>,
+    /// Their keys, the one drawn from last at the end: the ones CEF no longer draws into let go
+    /// (IMPORTED_KEPT): kept, each held its GPU memory after CEF had let it go (a page painting a
+    /// stream and its chat for half an hour: gigabytes).
+    pub(crate) imported_order: Vec<u64>,
     /// The buffers the page and its popup last came in (their keys in `imported`), and when to
     /// copy them again (settle): CEF hands a frame over with nothing to wait on, and copied
     /// there and then it can be the pool buffer as it last was, a frame from before (shown
@@ -453,6 +461,7 @@ impl PageState {
     /// Resized: CEF's buffers are new ones now.
     pub fn resized(&mut self) {
         self.imported.clear();
+        self.imported_order.clear();
         self.last = [None, None];
     }
 
@@ -550,12 +559,21 @@ wrap_render_handler! {
                 match dmabuf::import(&gpu.device, &Dmabuf { fd: plane.fd, width, height, stride: plane.stride, offset: plane.offset as u32, modifier: info.modifier, format }) {
                     Ok(texture) => {
                         slot.insert(gpu.layer(&texture.create_view(&Default::default())));
+                        trace!("a buffer of CEF's imported, {width}×{height} ({} kept)", state.imported.len());
                     }
                     Err(e) => {
                         state.error.get_or_insert(e);
                         return;
                     }
                 }
+            }
+            // (The ones not drawn into for longest let go, but the frames shown now: its few in turn kept.)
+            state.imported_order.retain(|k| *k != key);
+            state.imported_order.push(key);
+            while state.imported_order.len() > IMPORTED_KEPT {
+                let Some(i) = state.imported_order.iter().position(|k| !state.last.contains(&Some(*k))) else { break };
+                let old = state.imported_order.remove(i);
+                state.imported.remove(&old);
             }
             let target = state.target(gpu, type_ == PaintElementType::POPUP, width, height).clone();
             gpu.copy(&state.imported[&key], &target);
@@ -1188,7 +1206,17 @@ impl Page {
 
     /// Hidden (not drawn, its timers slowed) or shown again.
     pub fn hidden(&self, hidden: bool) {
-        self.shared.state.borrow_mut().hidden = hidden;
+        let mut st = self.shared.state.borrow_mut();
+        st.hidden = hidden;
+        // (CEF's buffers let go: hidden, it draws into none; shown, into new ones. Its last frame
+        // kept as our copy, `page`: shown again at once.)
+        if hidden {
+            st.imported.clear();
+            st.imported_order.clear();
+            st.last = [None, None];
+            st.settle_at = None;
+        }
+        drop(st);
         if let Some(h) = self.host() {
             h.was_hidden(hidden as _);
         }
