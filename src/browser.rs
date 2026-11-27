@@ -554,9 +554,7 @@ wrap_render_handler! {
             let (width, height) = (info.extra.coded_size.width as u32, info.extra.coded_size.height as u32);
             let gpu = &self.shared.gpu;
             let mut state = self.shared.state.borrow_mut();
-            let mut fresh = false;
             if let std::collections::hash_map::Entry::Vacant(slot) = state.imported.entry(key) {
-                fresh = true;
                 let format = if info.format == ColorType::RGBA_8888 { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Bgra8Unorm };
                 match dmabuf::import(&gpu.device, &Dmabuf { fd: plane.fd, width, height, stride: plane.stride, offset: plane.offset as u32, modifier: info.modifier, format }) {
                     Ok(texture) => {
@@ -577,17 +575,7 @@ wrap_render_handler! {
                 let old = state.imported_order.remove(i);
                 state.imported.remove(&old);
             }
-            // (A buffer CEF's just made: as it hands it over, maybe not drawn into yet, empty (a
-            // window's frame all black, a tab switched). The frame shown kept, if there's one at
-            // its size; this one copied as it settles.)
             let popup = type_ == PaintElementType::POPUP;
-            let showing = if popup { &state.popup } else { &state.page }.as_ref().is_some_and(|(t, _)| (t.width(), t.height()) == (width, height));
-            if fresh && showing {
-                state.last[popup as usize] = Some(key);
-                state.settle_at = Some(std::time::Instant::now() + SETTLE);
-                trace!("{} painted in a new buffer: copied as it settles", if popup { "popup" } else { "page" });
-                return;
-            }
             let target = state.target(gpu, popup, width, height).clone();
             gpu.copy(&state.imported[&key], &target);
             state.painted = true;
