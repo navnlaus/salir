@@ -82,6 +82,7 @@ pub fn run(salir: Salir) -> std::process::ExitCode {
     if let Some(code) = browser::subprocess() {
         return std::process::ExitCode::from(code.clamp(0, 255) as u8);
     }
+    crate::notes::note("salir", "Chromium's browser process, and the windows' drawing: it starts and runs the others (the zygotes, which fork pages' processes and the GPU process; the network and audio services), and puts each window's page and web views together on the GPU.", serde_json::json!({}));
     let cache = salir.data.clone().unwrap_or_else(|| std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")).join(&salir.name));
     // (This process's alone: CEF's others, started with exec, have the default again.)
     for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {

@@ -24,6 +24,7 @@ mod embed;
 mod gpu;
 mod keys;
 mod mpvvideo;
+mod notes;
 mod notify;
 mod plugin;
 mod popups;

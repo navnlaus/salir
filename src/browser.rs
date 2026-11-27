@@ -192,6 +192,7 @@ wrap_render_process_handler! {
             if let Some(browser) = browser {
                 WEB_PAGES.with(|w| w.borrow_mut().remove(&browser.identifier()));
                 VOLUMES.with(|v| v.borrow_mut().remove(&browser.identifier()));
+                crate::notes::page_gone(browser.identifier());
                 crate::notify::page_destroyed(browser.identifier());
             }
         }
@@ -247,6 +248,12 @@ wrap_render_process_handler! {
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             let web = browser.as_ref().and_then(|b| WEB_PAGES.with(|w| w.borrow().get(&b.identifier()).cloned()));
             let browser_id = browser.as_ref().map(|b| b.identifier());
+            // (This process's note: the page it runs, the app's or a web view's: notes.rs.)
+            if let (Some(id), Some(f)) = (browser_id, frame.as_ref())
+                && f.is_main() == 1
+            {
+                crate::notes::page(id, &CefString::from(&f.url()).to_string(), web.is_some());
+            }
             if browser.is_none() || web.is_some() {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
                 let (path, mpv, unblocked) = web.unwrap_or_default();
