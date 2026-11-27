@@ -253,6 +253,15 @@ wrap_render_process_handler! {
                 && f.is_main() == 1
             {
                 crate::notes::page(id, &CefString::from(&f.url()).to_string(), web.is_some());
+                // (A web view's: the app told which process its page is in.)
+                if web.is_some()
+                    && let Some(mut msg) = process_message_create(Some(&crate::notes::PROCESS.into()))
+                {
+                    if let Some(a) = msg.argument_list() {
+                        a.set_int(0, std::process::id() as i32);
+                    }
+                    f.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+                }
             }
             if browser.is_none() || web.is_some() {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
@@ -978,6 +987,18 @@ wrap_client! {
                 let Some(args) = message.argument_list() else { return 1 };
                 let s = |i: usize| CefString::from(&args.string(i)).to_string();
                 crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4), &s(5));
+                return 1;
+            }
+            // (Its page's process: told the app as it changes, a renderer of another site's.)
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::notes::PROCESS {
+                let pid = message.argument_list().map(|a| a.int(0)).unwrap_or(0);
+                if let Some(web) = &mut self.shared.state.borrow_mut().web
+                    && pid > 0
+                    && web.process != Some(pid)
+                {
+                    web.process = Some(pid);
+                    web.events.push(serde_json::json!({ "process": { "pid": pid } }));
+                }
                 return 1;
             }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::notify::MESSAGE {

@@ -14,6 +14,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// A page's process → salir: its pid (a web view's page, as it starts: the app told, {"process": {pid}}).
+pub const PROCESS: &str = "salir-process";
+
 fn dir() -> Option<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
     Some(PathBuf::from(runtime).join("process-notes"))

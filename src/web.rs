@@ -59,6 +59,7 @@
 //! notifications: notify.rs; and "notifications" as it's made, the decisions kept)
 //! (handOff: true, as it's made: its downloads, and magnet: links, the app's: {"handOff": {url,
 //! name, mime, size}}, not downloaded here; {download: url}, one the app asks for, is.)
+//! {"process": {pid}} (its page's process, a renderer: as it starts, and when it's another)
 //! (A link it opens elsewhere, middle- or Ctrl-clicked: {"openUrl": {url, disposition}}, the app's to open.)
 //! (the window's: for a page's fullscreen, the app's page laid out for it)
 
@@ -96,6 +97,8 @@ pub struct WebState {
     /// and its pages' media (volume.js), mpv's video's (videolayer.rs).
     pub volume: Option<f64>,
     pub muted: bool,
+    /// Its page's process (the renderer's pid), as last told the app ({"process": {pid}}).
+    pub process: Option<i32>,
     pub keys: HashSet<String>,
     pub downloads_dir: Option<PathBuf>,
     pub(crate) dialogs: HashMap<u64, JsdialogCallback>,
