@@ -78,7 +78,12 @@ impl Gpu {
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
             .map_err(|e| format!("no GPU: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("no device: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            // (Memory taken as it's needed: by default wgpu's allocator reserves it in blocks of
+            // a hundred MB and more, a new tab's window holding 200 MB for its few textures.)
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        })).map_err(|e| format!("no device: {e}"))?;
         device.on_uncaptured_error(Arc::new(|e| eprintln!("salir: wgpu: {e}")));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
