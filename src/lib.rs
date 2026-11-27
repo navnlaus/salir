@@ -25,6 +25,7 @@ mod gpu;
 mod keys;
 mod mpvvideo;
 mod notes;
+mod userscripts;
 mod notify;
 mod plugin;
 mod popups;

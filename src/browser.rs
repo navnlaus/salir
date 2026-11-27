@@ -172,6 +172,8 @@ thread_local! {
     // Web views' pages in this process: by browser, their cosmetic file, whether mpv plays their
     // video, and the file of sites left as they are.
     static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, bool, Option<String>)>> = RefCell::new(Default::default());
+    // By browser: the app's userscripts' file (userscripts.rs).
+    static USERSCRIPTS: RefCell<HashMap<i32, String>> = RefCell::new(Default::default());
     // By browser: its volume as last told (web.rs: VOLUME), for its pages as they start.
     static VOLUMES: RefCell<HashMap<i32, f64>> = RefCell::new(Default::default());
 }
@@ -186,6 +188,10 @@ wrap_render_process_handler! {
                 let cosmetic = CefString::from(&extra.string(Some(&crate::cosmetic::SWITCH.into()))).to_string();
                 let mpv = extra.bool(Some(&crate::mpvvideo::SWITCH.into())) == 1;
                 let unblocked = CefString::from(&extra.string(Some(&crate::web::UNBLOCKED_SWITCH.into()))).to_string();
+                let scripts = CefString::from(&extra.string(Some(&crate::userscripts::SWITCH.into()))).to_string();
+                if !scripts.is_empty() {
+                    USERSCRIPTS.with(|u| u.borrow_mut().insert(browser.identifier(), scripts));
+                }
                 WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), mpv, (!unblocked.is_empty()).then_some(unblocked))));
                 crate::notify::page_created(browser.identifier(), CefString::from(&extra.string(Some(&crate::notify::SWITCH.into()))).to_string());
             }
@@ -195,6 +201,7 @@ wrap_render_process_handler! {
             if let Some(browser) = browser {
                 WEB_PAGES.with(|w| w.borrow_mut().remove(&browser.identifier()));
                 VOLUMES.with(|v| v.borrow_mut().remove(&browser.identifier()));
+                USERSCRIPTS.with(|u| u.borrow_mut().remove(&browser.identifier()));
                 crate::notes::page_gone(browser.identifier());
                 crate::notify::page_destroyed(browser.identifier());
             }
@@ -272,6 +279,11 @@ wrap_render_process_handler! {
                 let is_main = frame.as_ref().is_some_and(|f| f.is_main() == 1);
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let Some(context) = context else { return };
+                // The app's userscripts that match it (userscripts.rs): the user's own, even on a site
+                // otherwise left as it is.
+                if let Some(file) = browser_id.and_then(|id| USERSCRIPTS.with(|u| u.borrow().get(&id).cloned())) {
+                    crate::userscripts::run(context, &file, &url, is_main);
+                }
                 // A site left as it is (web.rs): nothing put in its pages, nor in their frames (the
                 // page's site: a frame's top one, as location.ancestorOrigins says).
                 if let Some(file) = unblocked {

@@ -27,6 +27,9 @@
 //!              in them or their frames (salir's scripts, scriptlets, elements hidden); every
 //!              view's, read again when it's given again (an option, or a message: a page
 //!              loaded after it, as it is now)
+//!   userscripts the app's userscripts, a JSON file: [{name, matches: [pattern], frames, code}]: each
+//!              run in the pages it matches as they start ("*": anything; userscripts.rs); every
+//!              view's, read again in a page's process when it's changed
 //!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in salir, drawn
 //!              where the page's own <video> is (videolayer.rs; the page's side, mpvvideo.rs):
 //!              every view's
@@ -378,6 +381,9 @@ pub fn extra_info() -> Option<DictionaryValue> {
     d.set_string(Some(&crate::notify::SWITCH.into()), Some(&crate::notify::decided().as_str().into()));
     if let Some(path) = unblocked_path() {
         d.set_string(Some(&UNBLOCKED_SWITCH.into()), Some(&path.as_str().into()));
+    }
+    if let Some(path) = crate::userscripts::path() {
+        d.set_string(Some(&crate::userscripts::SWITCH.into()), Some(&path.as_str().into()));
     }
     Some(d)
 }
@@ -879,6 +885,9 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(path) = str_of("unblocked") {
         set_unblocked(path);
+    }
+    if let Some(path) = str_of("userscripts") {
+        crate::userscripts::set(path);
     }
     // A DevTools call to its page ({"cdp": {method, params}}: Network.setCookies, say); its answer
     // not told.
