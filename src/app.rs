@@ -687,7 +687,19 @@ impl App {
                 }
                 None => {
                     let frame_rate = w.shared.state.borrow().frame_rate; // (its window's screen's)
-                    let state = browser::PageState { size: (1, 1), scale, frame_rate, web: Some(Default::default()), ..Default::default() };
+                    // Its size till its element's is told (one made hidden: a tab opened in the
+                    // background, it may never be, till it's shown): the largest shown web view's
+                    // in its window, else the window's. (A page that started at 1x1 laid itself
+                    // out for a phone's, and some never do again: 4chan's.)
+                    let size = w
+                        .embeds
+                        .iter()
+                        .filter(|e| matches!(e.imp, Imp::Web { .. }))
+                        .filter_map(|e| e.rect.map(|[_, _, rw, rh]| (rw.round() as i32, rh.round() as i32)))
+                        .max_by_key(|&(rw, rh)| rw * rh)
+                        .unwrap_or(w.shared.state.borrow().size);
+                    let size = (size.0.max(1), size.1.max(1));
+                    let state = browser::PageState { size, scale, frame_rate, web: Some(Default::default()), ..Default::default() };
                     let shared = Shared { state: Rc::new(RefCell::new(state)), gpu: self.gpu.clone() };
                     let context = crate::web::context(opt("profile").unwrap_or("default"));
                     let page = Page::open_web(&shared, opt("url").unwrap_or("about:blank"), context).ok_or("no page")?;
