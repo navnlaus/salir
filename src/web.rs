@@ -55,6 +55,7 @@
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
 //! {"volume": 0..1} (its sound: its pages' media, and mpv's video; with "mute", every view's own)
 //! {"unblocked": path} (the file of sites left as they are, changed: read again)
+//! {"cdp": {method, params}} (a DevTools call to its page, Network.setCookies say: its answer not told)
 //! {"notifications": {origin: bool | null}} {"notificationEvent": {id, type}} (web
 //! notifications: notify.rs; and "notifications" as it's made, the decisions kept)
 //! (handOff: true, as it's made: its downloads, and magnet: links, the app's: {"handOff": {url,
@@ -878,6 +879,14 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(path) = str_of("unblocked") {
         set_unblocked(path);
+    }
+    // A DevTools call to its page ({"cdp": {method, params}}: Network.setCookies, say); its answer
+    // not told.
+    if let (Some(cdp), Some(h)) = (m.get("cdp"), &host)
+        && let Some(method) = cdp.get("method").and_then(Value::as_str)
+    {
+        let message = json!({ "id": 900_000 + (std::process::id() % 1000), "method": method, "params": cdp.get("params").cloned().unwrap_or(json!({})) }).to_string();
+        h.send_dev_tools_message(Some(message.as_bytes()));
     }
     if let Some(e) = m.get("notificationEvent")
         && let (Some(id), Some(kind)) = (e.get("id").and_then(Value::as_str), e.get("type").and_then(Value::as_str))
