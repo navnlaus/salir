@@ -493,7 +493,10 @@ impl Video {
         }
         if let (Some((_, clip, _)), Some(v)) = (at, view) {
             let (pw, ph) = (page.0.max(1) as f32, page.1.max(1) as f32);
-            keys.push([(clip[0] - v[0]) / pw, (clip[1] - v[1]) / ph, (clip[0] + clip[2] - v[0]) / pw, (clip[1] + clip[3] - v[1]) / ph]);
+            // (2 pixels more each way: an edge between pixels, Chromium paints the pixel it's in a
+            // mix of the key colour, left showing: a pink line down the video's side.)
+            const EDGE: f32 = 2.0;
+            keys.push([(clip[0] - v[0] - EDGE) / pw, (clip[1] - v[1] - EDGE) / ph, (clip[0] + clip[2] - v[0] + EDGE) / pw, (clip[1] + clip[3] - v[1] + EDGE) / ph]);
         }
     }
 

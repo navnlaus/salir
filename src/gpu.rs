@@ -217,22 +217,77 @@ impl Gpu {
         let pipeline = self.compose_pipeline(surface.config.format);
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(background), store: wgpu::StoreOp::Store } })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipeline);
-            for layer in layers {
-                if layer.at.is_some() {
-                    pass.set_bind_group(0, &layer.bind, &[]);
-                    pass.draw(0..4, 0..1);
-                }
-            }
-        }
+        Self::draw_layers(&mut encoder, &view, &pipeline, background, layers);
         self.queue.submit([encoder.finish()]);
         surface.window.pre_present_notify();
         self.queue.present(frame);
+        if let Some(dir) = std::env::var_os("SALIR_RECORD") {
+            self.record(std::path::Path::new(&dir), surface, &pipeline, background, layers);
+        }
+    }
+
+    fn draw_layers(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, background: wgpu::Color, layers: &[&Layer]) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(background), store: wgpu::StoreOp::Store } })],
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        for layer in layers {
+            if layer.at.is_some() {
+                pass.set_bind_group(0, &layer.bind, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+    }
+
+    // SALIR_RECORD=dir (tests: a flicker caught): each frame shown drawn again at a quarter of its
+    // size, read back (not waited for), saved there as <ms since the epoch>.ppm.
+    fn record(&self, dir: &std::path::Path, surface: &Surface, pipeline: &wgpu::RenderPipeline, background: wgpu::Color, layers: &[&Layer]) {
+        let (w, h) = ((surface.config.width / 4).max(1), (surface.config.height / 4).max(1));
+        let format = surface.config.format;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("record"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let row = (w * 4).div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("record"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        Self::draw_layers(&mut encoder, &texture.create_view(&Default::default()), pipeline, background, layers);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let path = dir.join(format!("{ms}.ppm"));
+        let bgra = format == wgpu::TextureFormat::Bgra8Unorm;
+        let b = buffer.clone();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_err() {
+                return;
+            }
+            {
+                let Ok(data) = b.slice(..).get_mapped_range() else { return };
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let o = y * row as usize + x * 4;
+                        let px = &data[o..o + 4];
+                        out.extend_from_slice(&if bgra { [px[2], px[1], px[0]] } else { [px[0], px[1], px[2]] });
+                    }
+                }
+                let _ = std::fs::write(&path, out);
+            }
+            b.unmap();
+        });
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     fn compose_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {

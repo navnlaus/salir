@@ -136,10 +136,34 @@
   const playlists = []; // [{url, master, at}], the newest last
   const heard = (url, text) => {
     if (typeof text !== "string" || !text.startsWith("#EXTM3U") || !/^https?:/i.test(url)) return;
-    playlists.push({ url, master: text.includes("#EXT-X-STREAM-INF"), at: performance.now() });
+    const master = text.includes("#EXT-X-STREAM-INF");
+    playlists.push({ url, master, variant: master ? variant(url, text) : null, at: performance.now() });
     if (playlists.length > 20) playlists.shift();
   };
-  const playlist = () => [...playlists].reverse().find((p) => p.master)?.url ?? playlists.at(-1)?.url;
+  // (A master playlist's best variant, given to mpv in its place: told the master, mpv's reader
+  // (ffmpeg's) fetches and looks into every variant first, one after another, to play one: five
+  // seconds on Twitch before a picture. Not when the sound comes apart (EXT-X-MEDIA with a URI):
+  // a variant alone would play silent.)
+  const playlist = () => {
+    const m = [...playlists].reverse().find((p) => p.master);
+    return m ? m.variant ?? m.url : playlists.at(-1)?.url;
+  };
+  function variant(url, text) {
+    if (/#EXT-X-MEDIA:[^\n]*URI=/.test(text)) return null;
+    const lines = text.split(/\r?\n/);
+    let best = null;
+    lines.forEach((line, i) => {
+      if (!line.startsWith("#EXT-X-STREAM-INF:")) return;
+      const bw = Number(/[:,]BANDWIDTH=(\d+)/.exec(line)?.[1] ?? 0);
+      const next = lines.slice(i + 1).find((l) => l.trim() && !l.startsWith("#"))?.trim();
+      if (next && (!best || bw > best.bw)) best = { bw, uri: next };
+    });
+    try {
+      return best ? new URL(best.uri, url).href : null;
+    } catch {
+      return null;
+    }
+  }
   const XHR = XMLHttpRequest.prototype, xhrOpen = XHR.open;
   XHR.open = nat(function open(...args) {
     this.addEventListener("load", () => {
@@ -235,7 +259,19 @@
     if (!/^https?:/i.test(url)) url = [...el.querySelectorAll("source")].map((s) => s.src).find((u) => /^https?:/i.test(u)) ?? "";
     if (!/^https?:/i.test(url)) return;
     e.stopImmediatePropagation();
-    takeOver(el, url);
+    // (An HLS playlist set as its source (Twitch's player: told HLS plays here): a master's best
+    // variant played (see variant); the site still sees its own address.)
+    if (!/\.m3u8($|\?)|mpegurl/i.test(url)) return void takeOver(el, url);
+    players.set(el, null); // (taken, while its playlist's read)
+    const done = (play) => (players.delete(el), takeOver(el, url, false, play));
+    const timer = setTimeout(() => done(url), 1500);
+    nativeFetch(url).then((r) => r.text()).then((t) => {
+      clearTimeout(timer);
+      if (players.get(el) === null) done(t.includes("#EXT-X-STREAM-INF") ? variant(url, t) ?? url : url);
+    }, () => {
+      clearTimeout(timer);
+      if (players.get(el) === null) done(url);
+    });
   };
   addEventListener("error", onError, true);
   const attachShadow = Element.prototype.attachShadow;
@@ -254,7 +290,14 @@
     return native.play.call(this).catch((err) => new Promise((resolve, reject) => {
       if (err?.name !== "NotSupportedError") return reject(err);
       this.__salirWantsPlay = true;
-      setTimeout(() => (players.get(this)?.play().then(resolve, reject) ?? reject(err)), 400);
+      // (Once mpv has it: a moment, or while its playlist's read (null), till then.)
+      const retry = (n) => setTimeout(() => {
+        const p = players.get(this);
+        if (p) p.play().then(resolve, reject);
+        else if (p === null && n < 30) retry(n + 1);
+        else reject(err);
+      }, n ? 100 : 400);
+      retry(0);
     }));
   });
   M.pause = nat(function pause() {
@@ -267,8 +310,8 @@
 
   // `mse`: its player's Media Source left attached (stand-in buffers: playlists, below), the key
   // colour its background, not a frame.
-  function takeOver(el, url, mse = false) {
-    const id = mpv.create(url, location.href, navigator.userAgent, (navigator.languages ?? [navigator.language]).join(","));
+  function takeOver(el, url, mse = false, play = url) {
+    const id = mpv.create(play, location.href, navigator.userAgent, (navigator.languages ?? [navigator.language]).join(","));
     if (id < 0) return;
     const gen = mse ? null : new MediaStreamTrackGenerator({ kind: "video" });
     const writer = gen?.writable.getWriter();
