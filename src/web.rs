@@ -191,6 +191,42 @@ pub fn flush_soon() {
     });
 }
 
+// Web views closing (their unload handlers run first): when each was asked to.
+thread_local! {
+    static CLOSING: RefCell<Vec<(Instant, Shared)>> = const { RefCell::new(Vec::new()) };
+}
+/// A web view closing that hasn't closed this long is closed without its page's say (a page
+/// hung, or holding on in its unload handlers: its sound still playing, the tab gone): Chromium
+/// closes it at once, and its page's process with it, if no other page's in it.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// `shared`'s view asked to close: closed by force, if it hasn't, in a while (close_due).
+pub fn closing(shared: &Shared) {
+    CLOSING.with(|c| c.borrow_mut().push((Instant::now(), shared.clone())));
+}
+
+/// The web views closing too long, closed (app.rs: every turn).
+pub fn close_due() {
+    CLOSING.with(|c| {
+        c.borrow_mut().retain(|(at, shared)| {
+            let s = shared.state.borrow();
+            if s.closed || s.browser.is_none() {
+                return false;
+            }
+            if at.elapsed() < CLOSE_WAIT {
+                return true;
+            }
+            trace!("a web view not closed in {} s: closed by force", CLOSE_WAIT.as_secs());
+            let host = s.browser.as_ref().and_then(|b| b.host());
+            drop(s);
+            if let Some(h) = host {
+                h.close_browser(1);
+            }
+            false
+        });
+    });
+}
+
 /// Cookies written if it's time (app.rs: every turn): soon after a page loaded, and every 30 s.
 pub fn flush_if_due() {
     thread_local! {

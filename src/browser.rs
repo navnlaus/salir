@@ -1186,7 +1186,10 @@ impl Page {
         let window = self.shared.state.borrow().window.clone();
         match (window, self.host()) {
             (Some(w), _) => w.close(), // (a direct page's window: it asks the page, can_close)
-            (None, Some(h)) => h.close_browser(0),
+            (None, Some(h)) => {
+                h.close_browser(0);
+                crate::web::closing(&self.shared);
+            }
             (None, None) => self.shared.state.borrow_mut().closed = true,
         }
     }

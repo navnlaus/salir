@@ -241,6 +241,9 @@ impl Win {
     }
 }
 
+/// The longest salir waits to close, quitting (its windows' pages asked first), before it ends.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+
 struct EmbedLayer {
     id: u64,
     rect: Option<[f32; 4]>, // CSS pixels; None: not shown
@@ -372,6 +375,17 @@ impl App {
     }
 
     fn quit(&mut self) {
+        // (Not closed in a while, a page hung or holding on in its unload handlers, a window left on
+        // the screen with nothing to close it any more, its app gone: salir ends anyway. Its
+        // pages' processes end with it.)
+        if !self.quitting {
+            crate::web::flush_cookies();
+            std::thread::spawn(|| {
+                std::thread::sleep(QUIT_WAIT);
+                eprintln!("salir: not closed in {} s (a page hung?): ending", QUIT_WAIT.as_secs());
+                std::process::exit(0);
+            });
+        }
         self.quitting = true;
         for w in self.windows.values_mut() {
             close(w);
@@ -1489,6 +1503,7 @@ impl ApplicationHandler<Event> for App {
         let gpu = self.gpu.clone();
         let mut settle = None::<Instant>;
         crate::web::close_unadopted();
+        crate::web::close_due();
         crate::web::flush_if_due();
         // SIGTERM (a shutdown, a logout): closed as if every window's close button was pressed.
         if TERMINATED.load(std::sync::atomic::Ordering::Relaxed) && !self.quitting {
