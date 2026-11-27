@@ -81,6 +81,8 @@ use std::time::{Duration, Instant};
 pub struct WebState {
     /// What's happened in it, to tell the app's page.
     pub events: Vec<Value>,
+    /// Its DevTools answers' observer, once it's had a call with an id (cdp): kept registered.
+    pub cdp_observer: Option<Registration>,
     /// Its address, loaded once it's made (it's made blank: created()).
     pub start: Option<String>,
     /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
@@ -889,12 +891,24 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     if let Some(path) = str_of("userscripts") {
         crate::userscripts::set(path);
     }
-    // A DevTools call to its page ({"cdp": {method, params}}: Network.setCookies, say); its answer
-    // not told.
+    // A DevTools call to its page ({"cdp": {method, params, id?}}: Network.setCookies, say); with
+    // an id (1 to 899999), its answer told: {"cdp": {id, ok, result}} (Runtime.evaluate's value,
+    // say), as its other events are.
     if let (Some(cdp), Some(h)) = (m.get("cdp"), &host)
         && let Some(method) = cdp.get("method").and_then(Value::as_str)
     {
-        let message = json!({ "id": 900_000 + (std::process::id() % 1000), "method": method, "params": cdp.get("params").cloned().unwrap_or(json!({})) }).to_string();
+        let asked = cdp.get("id").and_then(Value::as_u64).filter(|id| (1..900_000).contains(id));
+        if asked.is_some() {
+            let mut st = shared.state.borrow_mut();
+            if let Some(web) = &mut st.web
+                && web.cdp_observer.is_none()
+            {
+                let mut observer = CdpAnswers::new(shared.clone());
+                web.cdp_observer = h.add_dev_tools_message_observer(Some(&mut observer));
+            }
+        }
+        let id = asked.unwrap_or(900_000 + (std::process::id() as u64 % 1000));
+        let message = json!({ "id": id, "method": method, "params": cdp.get("params").cloned().unwrap_or(json!({})) }).to_string();
         h.send_dev_tools_message(Some(message.as_bytes()));
     }
     if let Some(e) = m.get("notificationEvent")
@@ -1097,4 +1111,24 @@ pub fn normal_key(combo: &str) -> String {
     let key = key.first().copied().unwrap_or("");
     if key.chars().count() == 1 { out.push_str(&key.to_uppercase()) } else { out.push_str(key) }
     out
+}
+
+wrap_dev_tools_message_observer! {
+    // A view's DevTools answers to calls the app's page made with an id (command's cdp), told it.
+    struct CdpAnswers {
+        shared: Shared,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(&self, _browser: Option<&mut Browser>, message_id: ::std::os::raw::c_int, success: ::std::os::raw::c_int, result: Option<&[u8]>) {
+            if !(1..900_000).contains(&message_id) {
+                return;
+            }
+            let result: Value = result.and_then(|r| serde_json::from_slice(r).ok()).unwrap_or(Value::Null);
+            let mut st = self.shared.state.borrow_mut();
+            if let Some(web) = &mut st.web {
+                web.events.push(json!({ "cdp": { "id": message_id, "ok": success != 0, "result": result } }));
+            }
+        }
+    }
 }
