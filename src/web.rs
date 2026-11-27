@@ -73,7 +73,8 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// A view's own (in its PageState), beside what every page has.
@@ -613,6 +614,41 @@ fn blocked(url: &str) -> bool {
     }
 }
 
+// ---------------------------------------------------------------- a site's login (HTTP auth)
+
+// A site's login asked for (CEF's GetAuthCredentials, on its IO thread: nothing of the views'
+// state touched there): kept here, by the view's browser, its callback with it; the asks taken on
+// the UI thread with the view's events ({"auth": {id, origin, host, port, realm, scheme, proxy}}:
+// take_auth_asks); the app's answer ("auth": command) given to the callback (CEF's, any thread's).
+struct AuthWaiting(AuthCallback);
+// SAFETY: CEF's callbacks are reference-counted on its side and may be called on any thread.
+unsafe impl Send for AuthWaiting {}
+static AUTH_ASKS: Mutex<Vec<(i32, Value)>> = Mutex::new(Vec::new());
+static AUTH_WAITING: Mutex<Vec<(u64, AuthWaiting)>> = Mutex::new(Vec::new());
+static AUTH_NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// (IO thread) A login asked of the app for `browser`'s page: `ask` (its id added), `callback`
+/// answered as it answers.
+pub fn ask_auth(browser: i32, mut ask: Value, callback: AuthCallback) {
+    let id = AUTH_NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Some(o) = ask.as_object_mut() {
+        o.insert("id".into(), id.into());
+    }
+    AUTH_WAITING.lock().unwrap().push((id, AuthWaiting(callback)));
+    AUTH_ASKS.lock().unwrap().push((browser, json!({ "auth": ask })));
+}
+
+/// (UI thread) The logins asked of the app for `browser`'s page: its events.
+pub fn take_auth_asks(browser: i32) -> Vec<Value> {
+    let mut asks = AUTH_ASKS.lock().unwrap();
+    if asks.is_empty() {
+        return vec![];
+    }
+    let (mine, rest): (Vec<_>, Vec<_>) = asks.drain(..).partition(|(b, _)| *b == browser);
+    *asks = rest;
+    mine.into_iter().map(|(_, v)| v).collect()
+}
+
 wrap_resource_request_handler! {
     pub struct Blocker;
 
@@ -964,6 +1000,22 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         if let Some(cb) = callback {
             let text = d.get("text").and_then(Value::as_str).unwrap_or("");
             cb.cont(d.get("ok").and_then(Value::as_bool).unwrap_or(false) as i32, Some(&text.into()));
+        }
+    }
+    // A site's login answered (ask_auth): {"auth": {id, username, password}}, or {id, cancel: true}.
+    if let Some(d) = m.get("auth") {
+        let id = d.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let waiting = {
+            let mut w = AUTH_WAITING.lock().unwrap();
+            w.iter().position(|(i, _)| *i == id).map(|at| w.remove(at).1)
+        };
+        if let Some(AuthWaiting(cb)) = waiting {
+            if d.get("cancel").and_then(Value::as_bool).unwrap_or(false) {
+                cb.cancel();
+            } else {
+                let (u, p) = (d.get("username").and_then(Value::as_str).unwrap_or(""), d.get("password").and_then(Value::as_str).unwrap_or(""));
+                cb.cont(Some(&u.into()), Some(&p.into()));
+            }
         }
     }
     if let Some(d) = m.get("files") {

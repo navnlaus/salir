@@ -488,7 +488,12 @@ impl App {
                         window.set_cursor(c);
                     }
                 }
+                // (Its page's logins asked for: web.rs's ask_auth, by its browser.)
+                let browser_id = st.browser.as_ref().map(|b| cef::ImplBrowser::identifier(b));
                 if let Some(web) = &mut st.web {
+                    if let Some(id) = browser_id {
+                        web.events.extend(crate::web::take_auth_asks(id));
+                    }
                     told.extend(std::mem::take(&mut web.events).into_iter().map(|m| (e.id, m)));
                 }
             }

@@ -110,7 +110,9 @@ wrap_app! {
         fn on_before_command_line_processing(&self, _process_type: Option<&CefStringUtf16>, command_line: Option<&mut CommandLine>) {
             let Some(command_line) = command_line else { return };
             // (And nothing to Google behind the page's back: Chrome's updates, pings, checks.)
-            for switch in ["no-startup-window", "noerrdialogs", "hide-crash-restore-bubble", "disable-session-crashed-bubble", "disable-background-networking", "disable-component-update", "disable-domain-reliability", "disable-client-side-phishing-detection", "no-pings", "disable-sync"] {
+            // (disable-chrome-login-prompt: a site's login asked of salir (auth_credentials), not
+            // in Chrome's own window, which a page with a tab gets otherwise.)
+            for switch in ["disable-chrome-login-prompt", "no-startup-window", "noerrdialogs", "hide-crash-restore-bubble", "disable-session-crashed-bubble", "disable-background-networking", "disable-component-update", "disable-domain-reliability", "disable-client-side-phishing-detection", "no-pings", "disable-sync"] {
                 command_line.append_switch(Some(&switch.into()));
             }
             // Chrome's features that reach Google anyway: the Optimization Guide installs its
@@ -824,6 +826,17 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // A site's login asked for (HTTP auth: Basic, Digest; or a proxy's), on CEF's IO thread: a
+        // web view's to the app (web.rs: ask_auth; it asks in the tab, as Brave does). (Chrome's own
+        // window for it off: disable-chrome-login-prompt, below.)
+        fn auth_credentials(&self, browser: Option<&mut Browser>, origin_url: Option<&CefString>, is_proxy: ::std::os::raw::c_int, host: Option<&CefString>, port: ::std::os::raw::c_int, realm: Option<&CefString>, scheme: Option<&CefString>, callback: Option<&mut AuthCallback>) -> ::std::os::raw::c_int {
+            let (true, Some(browser), Some(callback)) = (self.web, browser, callback) else { return 0 };
+            let text = |t: Option<&CefString>| t.map(|t| t.to_string()).unwrap_or_default();
+            trace!("a login asked for: {} ({})", text(host), text(realm));
+            crate::web::ask_auth(browser.identifier(), serde_json::json!({ "origin": text(origin_url), "host": text(host), "port": port, "realm": text(realm), "scheme": text(scheme), "proxy": is_proxy != 0 }), callback.clone());
+            1
+        }
+
         // A link a web view's page opens elsewhere (middle-clicked, Ctrl+clicked: a tab, behind or
         // in front; Shift: a window): the app's to open ({"openUrl": {url, disposition}}), not this
         // page sent there (CEF's own way, as nothing else would take it).
