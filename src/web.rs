@@ -53,6 +53,7 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! {"volume": 0..1} (its sound: its pages' media, and mpv's video; with "mute", every view's own)
 //! {"unblocked": path} (the file of sites left as they are, changed: read again)
 //! {"notifications": {origin: bool | null}} {"notificationEvent": {id, type}} (web
 //! notifications: notify.rs; and "notifications" as it's made, the decisions kept)
@@ -91,6 +92,10 @@ pub struct WebState {
     /// Its page's videos mpv plays, drawn by salir where they are (videolayer.rs).
     #[cfg(target_os = "linux")]
     pub videos: Vec<crate::videolayer::Video>,
+    /// Its volume, 0 to 1 (None: 1), and muted: the app's ({"volume"}, {"mute"}); Chromium's sound
+    /// and its pages' media (volume.js), mpv's video's (videolayer.rs).
+    pub volume: Option<f64>,
+    pub muted: bool,
     pub keys: HashSet<String>,
     pub downloads_dir: Option<PathBuf>,
     pub(crate) dialogs: HashMap<u64, JsdialogCallback>,
@@ -374,6 +379,8 @@ pub fn extra_info() -> Option<DictionaryValue> {
 }
 
 pub const WEB_MARK: &str = "salir-web";
+/// A tab's volume in its pages (a function of the scale): volume.js.
+const VOLUME_JS: &str = include_str!("volume.js");
 /// In extra_info: the file of sites left as they are.
 pub const UNBLOCKED_SWITCH: &str = "salir-unblocked";
 
@@ -651,6 +658,14 @@ wrap_load_handler! {
                 flush_soon(); // (a login's cookies: on disk, not only in memory)
             }
             push(&self.shared, json!({ "loading": is_loading != 0, "back": can_go_back != 0, "forward": can_go_forward != 0 }));
+        }
+
+        // (A frame starting a page, the view's volume not 1: its media scaled, before its scripts.)
+        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+            let volume = self.shared.state.borrow().web.as_ref().and_then(|w| w.volume).filter(|v| *v < 1.0);
+            if let (Some(volume), Some(f)) = (volume, frame) {
+                f.execute_java_script(Some(&format!("{VOLUME_JS}({volume})").as_str().into()), None, 0);
+            }
         }
 
         fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, error_code: Errorcode, error_text: Option<&CefString>, failed_url: Option<&CefString>) {
@@ -944,6 +959,31 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let (Some(mute), Some(h)) = (m.get("mute").and_then(Value::as_bool), &host) {
         h.set_audio_muted(mute as i32);
+        if let Some(web) = &mut shared.state.borrow_mut().web {
+            web.muted = mute;
+            let volume = web.volume.unwrap_or(1.0);
+            for v in &mut web.videos {
+                v.tab_audio(volume, mute);
+            }
+        }
+    }
+    if let Some(volume) = m.get("volume").and_then(Value::as_f64) {
+        let volume = volume.clamp(0.0, 1.0);
+        if let Some(web) = &mut shared.state.borrow_mut().web {
+            web.volume = Some(volume);
+            let muted = web.muted;
+            for v in &mut web.videos {
+                v.tab_audio(volume, muted);
+            }
+        }
+        let code = format!("{VOLUME_JS}({volume})");
+        let mut ids = CefStringList::new();
+        browser.frame_identifiers(Some(&mut ids));
+        for id in ids.into_iter() {
+            if let Some(f) = browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
+                f.execute_java_script(Some(&code.as_str().into()), None, 0);
+            }
+        }
     }
     if let Some(keys) = m.get("keys") {
         set_keys(shared, keys);

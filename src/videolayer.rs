@@ -220,6 +220,11 @@ pub struct Video {
     sent: u64,
     last_frame: Option<Instant>,
     fps: f64, // the video's, for its cadence (stutters)
+    // Its sound: the page's volume (0..100) and mute, and its tab's (web.rs: a scale, muted).
+    page_volume: f64,
+    page_mute: bool,
+    tab_volume: f64,
+    tab_muted: bool,
     /// Its window's screen's time between refreshes (ms): a frame's held a whole number of them.
     pub refresh_ms: f64,
     error: Option<String>,
@@ -308,7 +313,7 @@ impl Video {
                 std::thread::Builder::new().name("salir-mpv-state".into()).spawn(move || state_thread(h, shared)).ok()
             };
             trace!("mpv video {id}: {url}");
-            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, refresh_ms: 1000.0 / 60.0, error: None, edges: None })
+            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, page_volume: 100.0, page_mute: false, tab_volume: 1.0, tab_muted: false, refresh_ms: 1000.0 / 60.0, error: None, edges: None })
         }
     }
 
@@ -328,12 +333,37 @@ impl Video {
         unsafe { (l.command)(self.mpv, ptrs.as_ptr()) };
     }
 
-    /// A property the page's player sets (pause, volume, mute, speed, loop), nothing else.
-    pub fn set(&self, name: &str, value: &str) {
-        let Some(l) = lib() else { return };
-        if ["pause", "volume", "mute", "speed", "loop-file"].contains(&name) {
-            unsafe { (l.set_property_string)(self.mpv, cstr(name).as_ptr(), cstr(value).as_ptr()) };
+    /// A property the page's player sets (pause, volume, mute, speed, loop), nothing else. (Its
+    /// volume and mute: as its tab's allow.)
+    pub fn set(&mut self, name: &str, value: &str) {
+        match name {
+            "volume" => {
+                self.page_volume = value.parse().unwrap_or(100.0);
+                self.sound();
+            }
+            "mute" => {
+                self.page_mute = value == "yes";
+                self.sound();
+            }
+            "pause" | "speed" | "loop-file" => self.property(name, value),
+            _ => {}
         }
+    }
+
+    /// Its tab's volume (0..1) and mute.
+    pub fn tab_audio(&mut self, volume: f64, muted: bool) {
+        (self.tab_volume, self.tab_muted) = (volume, muted);
+        self.sound();
+    }
+
+    fn sound(&self) {
+        self.property("volume", &format!("{:.1}", self.page_volume * self.tab_volume));
+        self.property("mute", if self.page_mute || self.tab_muted { "yes" } else { "no" });
+    }
+
+    fn property(&self, name: &str, value: &str) {
+        let Some(l) = lib() else { return };
+        unsafe { (l.set_property_string)(self.mpv, cstr(name).as_ptr(), cstr(value).as_ptr()) };
     }
 
     /// Its new state, if there's one the page hasn't been told: (state, stats).
@@ -673,7 +703,8 @@ pub fn message(shared: &crate::browser::Shared, frame: &str, op: &str, id: i32, 
     let found = web.videos.iter().position(|v| v.frame == frame && v.id == id);
     match (op, found) {
         ("create", None) => {
-            if let Some(v) = Video::new(frame, id, a, b, c, d) {
+            if let Some(mut v) = Video::new(frame, id, a, b, c, d) {
+                v.tab_audio(web.volume.unwrap_or(1.0), web.muted);
                 web.videos.push(v);
                 st.painted = true; // (drawn: its renderer made there)
             }
