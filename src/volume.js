@@ -1,8 +1,9 @@
 // A web view's volume (web.rs: the app's, a tab's), in a page and its frames: each <audio> and
-// <video> played at the page's own volume times the tab's (`scale`, 0 to 1). The page sees its own
-// (volume reads back as it set it). Run by salir in each frame as it starts loading, and again as
-// it changes, while it isn't 1; a call again sets the scale. (Video mpv plays, salir's video.js:
-// the tab's volume applied by salir to mpv instead. Web Audio's: not scaled.)
+// <video> played at the page's own volume times the tab's (`scale`, 0 to 1), and its Web Audio.
+// The page sees its own (volume reads back as it set it). Put in each page as it starts
+// (browser.rs: the scale its process was told), and run by salir in each frame as it starts
+// loading and as the volume changes; a call again sets the scale. (Video mpv plays, salir's video.js: the tab's volume applied by salir to
+// mpv instead.)
 ((scale) => {
   const K = Symbol.for("salir.volume");
   if (!globalThis[K]) {
@@ -30,11 +31,45 @@
       return play.apply(this, arguments);
     }, "play");
     addEventListener("play", (e) => e.target instanceof HTMLMediaElement && put(e.target), true); // (autoplay's)
+
+    // Web Audio: what's connected to a context's speakers (its destination) connected through a
+    // gain of salir's there instead, the tab's volume; a disconnect from them, from that. The page
+    // sees its own: connect() returns what it was given, destination is the context's own. (Not an
+    // OfflineAudioContext's: rendered, not heard.)
+    const N = globalThis.AudioNode?.prototype, AD = globalThis.AudioDestinationNode;
+    const gains = new Map(); // a context -> its gain (iterated: the scale changed), weakly held
+    const gainOf = new WeakMap();
+    const through = (node, dest) => {
+      if (!(dest instanceof AD) || (globalThis.OfflineAudioContext && dest.context instanceof OfflineAudioContext)) return dest;
+      let g = gainOf.get(dest.context);
+      if (!g) {
+        g = new GainNode(dest.context, { gain: s });
+        connect.call(g, dest);
+        gainOf.set(dest.context, g);
+        gains.set(new WeakRef(dest.context), g);
+      }
+      return g;
+    };
+    const connect = N?.connect, disconnect = N?.disconnect;
+    if (connect && AD) {
+      N.connect = nat(function connect_(dest, ...rest) {
+        const r = connect.call(this, through(this, dest), ...rest);
+        return r === undefined ? r : dest;
+      }, "connect");
+      N.disconnect = nat(function disconnect_(...args) {
+        if (args[0] instanceof AD) args[0] = gainOf.get(args[0].context) ?? args[0];
+        return disconnect.apply(this, args);
+      }, "disconnect");
+    }
     Object.defineProperty(globalThis, K, {
       configurable: true,
       value: (v) => {
         s = Math.min(1, Math.max(0, Number(v) || 0));
         for (const el of document.querySelectorAll("audio, video")) put(el);
+        for (const [ref, g] of gains) {
+          if (ref.deref()) g.gain.value = s;
+          else gains.delete(ref);
+        }
       },
     });
   }

@@ -169,6 +169,8 @@ thread_local! {
     // Web views' pages in this process: by browser, their cosmetic file, whether mpv plays their
     // video, and the file of sites left as they are.
     static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, bool, Option<String>)>> = RefCell::new(Default::default());
+    // By browser: its volume as last told (web.rs: VOLUME), for its pages as they start.
+    static VOLUMES: RefCell<HashMap<i32, f64>> = RefCell::new(Default::default());
 }
 
 wrap_render_process_handler! {
@@ -189,6 +191,7 @@ wrap_render_process_handler! {
         fn on_browser_destroyed(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser {
                 WEB_PAGES.with(|w| w.borrow_mut().remove(&browser.identifier()));
+                VOLUMES.with(|v| v.borrow_mut().remove(&browser.identifier()));
                 crate::notify::page_destroyed(browser.identifier());
             }
         }
@@ -197,6 +200,13 @@ wrap_render_process_handler! {
         fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let (Some(frame), Some(message)) = (frame, message) else { return 0 };
             let name = CefString::from(&message.name()).to_string();
+            if name == crate::web::VOLUME {
+                if let (Some(b), Some(a)) = (browser.as_ref(), message.argument_list()) {
+                    let v = CefString::from(&a.string(0)).to_string().parse().unwrap_or(1.0);
+                    VOLUMES.with(|m| m.borrow_mut().insert(b.identifier(), v));
+                }
+                return 1;
+            }
             if name == crate::notify::DECIDED {
                 if let (Some(b), Some(a)) = (browser, message.argument_list()) {
                     crate::notify::page_decided(b.identifier(), CefString::from(&a.string(0)).to_string());
@@ -236,6 +246,7 @@ wrap_render_process_handler! {
 
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             let web = browser.as_ref().and_then(|b| WEB_PAGES.with(|w| w.borrow().get(&b.identifier()).cloned()));
+            let browser_id = browser.as_ref().map(|b| b.identifier());
             if browser.is_none() || web.is_some() {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
                 let (path, mpv, unblocked) = web.unwrap_or_default();
@@ -257,7 +268,7 @@ wrap_render_process_handler! {
                         return;
                     }
                 }
-                // (SALIR_INJECT_TEST=none|nompv|noprivacy: tests, what's put in pages left out.)
+                // (SALIR_INJECT_TEST=none|nompv|noprivacy|novolume: tests, what's put in pages left out.)
                 let test = std::env::var("SALIR_INJECT_TEST").unwrap_or_default();
                 if test == "none" {
                     return;
@@ -278,6 +289,13 @@ wrap_render_process_handler! {
                 // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
                 if mpv && test != "nompv" {
                     crate::mpvvideo::install(context);
+                }
+                // Its tab's volume: its media's, its Web Audio's (volume.js).
+                if test != "novolume" {
+                    let volume = browser_id.and_then(|id| VOLUMES.with(|v| v.borrow().get(&id).copied())).unwrap_or(1.0);
+                    let (mut retval, mut exception) = (None, None);
+                    let code = format!("{}({volume})", crate::web::VOLUME_JS);
+                    context.eval(Some(&code.as_str().into()), Some(&"salir://volume.js".into()), 1, Some(&mut retval), Some(&mut exception));
                 }
                 // Do Not Track and Global Privacy Control, as the headers say (web.rs).
                 let (mut retval, mut exception) = (None, None);

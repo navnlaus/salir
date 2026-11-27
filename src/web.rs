@@ -380,7 +380,9 @@ pub fn extra_info() -> Option<DictionaryValue> {
 
 pub const WEB_MARK: &str = "salir-web";
 /// A tab's volume in its pages (a function of the scale): volume.js.
-const VOLUME_JS: &str = include_str!("volume.js");
+pub const VOLUME_JS: &str = include_str!("volume.js");
+/// salir → a page's process: its view's volume (a string, 0..1), for its pages made after.
+pub const VOLUME: &str = "salir-volume";
 /// In extra_info: the file of sites left as they are.
 pub const UNBLOCKED_SWITCH: &str = "salir-unblocked";
 
@@ -982,6 +984,12 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         for id in ids.into_iter() {
             if let Some(f) = browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
                 f.execute_java_script(Some(&code.as_str().into()), None, 0);
+                if let Some(mut msg) = process_message_create(Some(&VOLUME.into())) {
+                    if let Some(a) = msg.argument_list() {
+                        a.set_string(0, Some(&volume.to_string().as_str().into()));
+                    }
+                    f.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+                }
             }
         }
     }
