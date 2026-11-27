@@ -440,10 +440,13 @@
     // its object-fit and object-position have it; told as it changes. Nothing: not shown.
     let style = null, styleAt = 0, still = false, told = "";
     const place = () => {
+      // (Its tab hidden: its place kept as last told, not "not shown": shown again, its page's last
+      // frame is drawn at once, and the video with it, not a black hole till the place comes.)
+      if (document.hidden) return;
       let where = null;
       const me = here();
       want(); // (its frame's place asked of its parent: it has a video)
-      if (me && el.isConnected && !document.hidden && p.w > 0 && p.h > 0) {
+      if (me && el.isConnected && p.w > 0 && p.h > 0) {
         const now = performance.now();
         if (!style || now - styleAt > 500) (style = getComputedStyle(el)), (still = stays(el)), (styleAt = now);
         const box = contentBox(el, style);

@@ -50,6 +50,8 @@ pub enum Event {
 static PUMP_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static PUMPED: Mutex<Option<Instant>> = Mutex::new(None); // (last done)
 static PROXY: OnceLock<Mutex<EventLoopProxy<Event>>> = OnceLock::new();
+// How long a hidden view's drawn at most, waiting for its window's page to paint (see `hiding`).
+const HIDE_WAIT: Duration = Duration::from_millis(300);
 const PUMP_AT_LEAST: Duration = Duration::from_millis(33); // (CEF's advice: every 1/30 s at the longest)
 // With a direct window open: often. (Its input comes to Chromium, from its own window, only as
 // its work is done; CEF doesn't ask for that.)
@@ -249,6 +251,10 @@ struct EmbedLayer {
     id: u64,
     rect: Option<[f32; 4]>, // CSS pixels; None: not shown
     told_shown: Option<bool>, // (a web view's: what its page was told, shown or hidden)
+    // Hidden since then, but drawn till its window's page has painted again (what's to be there
+    // instead: a page of its own, another view's place), or a moment's gone: not a frame with
+    // nothing there (the window's background: black, a tab switched).
+    hiding: Option<(Instant, bool)>, // (since, the page painted since)
     wants_frame: bool,
     imp: Imp,
 }
@@ -491,7 +497,24 @@ impl App {
                     page.deliver(&json!({ "$": "embed.message", "id": id, "message": message }));
                 }
             }
-            if painted {
+            // (Views hidden: gone once the page's painted what's there instead, or after HIDE_WAIT.)
+            // (And the views shown instead have a frame to show: one never shown yet (a tab in the
+            // background since it opened) has none till it's painted.)
+            let ready = w.embeds.iter().all(|e| match &e.imp {
+                Imp::Web { shared, .. } if e.rect.is_some() && e.hiding.is_none() => shared.state.borrow().page.is_some(),
+                _ => true,
+            });
+            let mut hid = false;
+            for e in &mut w.embeds {
+                if let Some((_, since)) = &mut e.hiding {
+                    *since |= painted;
+                }
+                if e.hiding.is_some_and(|(t, since)| (since && ready) || t.elapsed() >= HIDE_WAIT) {
+                    (e.hiding, e.rect) = (None, None);
+                    hid = true;
+                }
+            }
+            if painted || hid {
                 w.redraw();
             }
             // (Its popups to the page too: {openUrl: {url, disposition}}, as a web view's are, for it to open.)
@@ -600,7 +623,13 @@ impl App {
                             e.told_shown = Some(rect.is_some());
                         }
                     }
-                    e.rect = rect;
+                    // (Hidden: drawn as it was till the window's page paints, see `hiding`.)
+                    if rect.is_none() && e.rect.is_some() && matches!(e.imp, Imp::Web { .. }) {
+                        e.hiding.get_or_insert((Instant::now(), false));
+                    } else {
+                        e.hiding = None;
+                        e.rect = rect;
+                    }
                     w.redraw();
                 }
             }
@@ -759,7 +788,7 @@ impl App {
             return Err(format!("no embed \"{kind}\" (salir --plugin {kind}=path.so)"));
         };
         let w = self.windows.get_mut(&key).ok_or("no window")?;
-        w.embeds.push(EmbedLayer { id, rect: None, told_shown: None, wants_frame: true, imp });
+        w.embeds.push(EmbedLayer { id, rect: None, told_shown: None, hiding: None, wants_frame: true, imp });
         Ok(())
     }
 
@@ -1035,6 +1064,9 @@ fn web_keyboard(w: &mut Win, to: Option<u64>) {
 fn web_at(w: &Win, x: f64, y: f64) -> Option<(u64, f64, f64)> {
     w.embeds.iter().rev().find_map(|e| {
         let Imp::Web { pointer: true, .. } = &e.imp else { return None };
+        if e.hiding.is_some() {
+            return None; // (hidden, only still drawn)
+        }
         let [rx, ry, rw, rh] = e.rect?;
         let (rx, ry) = (rx as f64, ry as f64);
         (x >= rx && y >= ry && x < rx + rw as f64 && y < ry + rh as f64).then_some((e.id, rx, ry))
