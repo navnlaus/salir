@@ -132,6 +132,9 @@ wrap_app! {
             // their mapping fails now and then ("Failed to map NvKmsKapiMemory"), and the process
             // using them dies (Chromium's GPU process: SIGTRAP; Brave's tabs did too, till this).
             command_line.append_switch(Some(&"disable-gpu-memory-buffer-video-frames".into()));
+            // Every page may play sound at once (Chromium's rule is a click in the page first: a stream
+            // opened again, the browser started again, began muted).
+            command_line.append_switch_with_value(Some(&"autoplay-policy".into()), Some(&"no-user-gesture-required".into()));
             // SALIR_CHROMIUM_FLAGS="name=value name": Chromium's own switches, passed on.
             for switch in std::env::var("SALIR_CHROMIUM_FLAGS").unwrap_or_default().split_whitespace() {
                 let switch = switch.trim_start_matches('-');
