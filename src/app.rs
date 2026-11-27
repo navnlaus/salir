@@ -686,9 +686,6 @@ impl App {
             if let Some(path) = opt("unblocked") {
                 crate::web::set_unblocked(path);
             }
-            if let Some(path) = opt("autoplay") {
-                crate::web::set_autoplay(path);
-            }
             // (Only where salir can play it: libmpv there, Linux's GL so far.)
             #[cfg(target_os = "linux")]
             if opt("video") == Some("mpv") && crate::videolayer::available() {
