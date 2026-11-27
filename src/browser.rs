@@ -166,8 +166,9 @@ wrap_browser_process_handler! {
 // In a page's process: window.salir, its native half a function that sends a process message.
 // Not in a web view's (web.rs): a web page's, not the app's (marked so as it's made: extra_info).
 thread_local! {
-    // Web views' pages in this process: by browser, their cosmetic file and whether mpv plays their video.
-    static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, bool)>> = RefCell::new(Default::default());
+    // Web views' pages in this process: by browser, their cosmetic file, whether mpv plays their
+    // video, and the file of sites left as they are.
+    static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, bool, Option<String>)>> = RefCell::new(Default::default());
 }
 
 wrap_render_process_handler! {
@@ -179,7 +180,8 @@ wrap_render_process_handler! {
             if extra.bool(Some(&crate::web::WEB_MARK.into())) == 1 {
                 let cosmetic = CefString::from(&extra.string(Some(&crate::cosmetic::SWITCH.into()))).to_string();
                 let mpv = extra.bool(Some(&crate::mpvvideo::SWITCH.into())) == 1;
-                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), mpv)));
+                let unblocked = CefString::from(&extra.string(Some(&crate::web::UNBLOCKED_SWITCH.into()))).to_string();
+                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), mpv, (!unblocked.is_empty()).then_some(unblocked))));
                 crate::notify::page_created(browser.identifier(), CefString::from(&extra.string(Some(&crate::notify::SWITCH.into()))).to_string());
             }
         }
@@ -236,9 +238,25 @@ wrap_render_process_handler! {
             let web = browser.as_ref().and_then(|b| WEB_PAGES.with(|w| w.borrow().get(&b.identifier()).cloned()));
             if browser.is_none() || web.is_some() {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
-                let (path, mpv) = web.unwrap_or_default();
+                let (path, mpv, unblocked) = web.unwrap_or_default();
+                let is_main = frame.as_ref().is_some_and(|f| f.is_main() == 1);
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let Some(context) = context else { return };
+                // A site left as it is (web.rs): nothing put in its pages, nor in their frames (the
+                // page's site: a frame's top one, as location.ancestorOrigins says).
+                if let Some(file) = unblocked {
+                    let top = if is_main {
+                        url.clone()
+                    } else {
+                        let (mut retval, mut exception) = (None, None);
+                        let code = "(() => { const a = location.ancestorOrigins; return a && a.length ? a[a.length - 1] : location.href; })()";
+                        context.eval(Some(&code.into()), Some(&"salir://top.js".into()), 1, Some(&mut retval), Some(&mut exception));
+                        retval.map(|v| CefString::from(&v.string_value()).to_string()).unwrap_or_default()
+                    };
+                    if crate::web::unblocked_in_page(&file, &top) {
+                        return;
+                    }
+                }
                 // (SALIR_INJECT_TEST=none|nompv|noprivacy: tests, what's put in pages left out.)
                 let test = std::env::var("SALIR_INJECT_TEST").unwrap_or_default();
                 if test == "none" {
@@ -334,6 +352,9 @@ pub struct PageState {
     /// The page's size, in CSS pixels, and pixels to one of those.
     pub size: (i32, i32),
     pub scale: f32,
+    /// Not shown (a web view whose element isn't: a background tab's): told to Chromium as it's
+    /// made, and as it changes (the page's visibilityState "hidden", as a browser's tabs behind).
+    pub hidden: bool,
     /// What the page sent (window.salir), not yet seen to.
     pub messages: Vec<Value>,
     pub title: Option<String>,
@@ -1106,6 +1127,7 @@ impl Page {
 
     /// Hidden (not drawn, its timers slowed) or shown again.
     pub fn hidden(&self, hidden: bool) {
+        self.shared.state.borrow_mut().hidden = hidden;
         if let Some(h) = self.host() {
             h.was_hidden(hidden as _);
         }

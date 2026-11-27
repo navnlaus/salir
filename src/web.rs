@@ -22,6 +22,11 @@
 //!              the background, every view's, the last one given
 //!   cosmetic   what pages are given as they start (cosmetic.rs: scriptlets, elements
 //!              hidden), a JSON file: every view's
+//!   unblocked  a file of sites left as they are, a JSON array of hosts ("boards.4chan.org"):
+//!              nothing refused in their pages (blocklist, filters, popup rules), nothing put
+//!              in them or their frames (salir's scripts, scriptlets, elements hidden); every
+//!              view's, read again when it's given again (an option, or a message: a page
+//!              loaded after it, as it is now)
 //!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in salir, drawn
 //!              where the page's own <video> is (videolayer.rs; the page's side, mpvvideo.rs):
 //!              every view's
@@ -48,6 +53,7 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! {"unblocked": path} (the file of sites left as they are, changed: read again)
 //! {"notifications": {origin: bool | null}} {"notificationEvent": {id, type}} (web
 //! notifications: notify.rs; and "notifications" as it's made, the decisions kept)
 //! (handOff: true, as it's made: its downloads, and magnet: links, the app's: {"handOff": {url,
@@ -137,6 +143,9 @@ pub fn created(shared: &Shared, browser: &Browser) {
         return;
     }
     if let Some(h) = browser.host() {
+        if shared.state.borrow().hidden {
+            h.was_hidden(1); // (made while its element isn't shown: a tab opened behind)
+        }
         if let Some(params) = IDENTITY.read().unwrap().clone() {
             let message = json!({ "id": 1, "method": "Emulation.setUserAgentOverride", "params": params }).to_string();
             h.send_dev_tools_message(Some(message.as_bytes()));
@@ -322,10 +331,15 @@ pub fn extra_info() -> Option<DictionaryValue> {
     }
     d.set_bool(Some(&crate::mpvvideo::SWITCH.into()), mpv_video() as i32);
     d.set_string(Some(&crate::notify::SWITCH.into()), Some(&crate::notify::decided().as_str().into()));
+    if let Some(path) = unblocked_path() {
+        d.set_string(Some(&UNBLOCKED_SWITCH.into()), Some(&path.as_str().into()));
+    }
     Some(d)
 }
 
 pub const WEB_MARK: &str = "salir-web";
+/// In extra_info: the file of sites left as they are.
+pub const UNBLOCKED_SWITCH: &str = "salir-unblocked";
 
 // ---------------------------------------------------------------- blocking
 
@@ -338,6 +352,9 @@ static POPUPS: RwLock<Option<Arc<crate::popups::Rules>>> = RwLock::new(None);
 
 /// Why a popup to `url`, opened by a page at `opener`, isn't to be opened (the lists' popup rules), or None.
 pub fn popup_refused(url: &str, opener: &str) -> Option<&'static str> {
+    if unblocked(opener) {
+        return None;
+    }
     POPUPS.read().unwrap().as_ref()?.refuses(url, opener)
 }
 static FILTERS_LOADING: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -386,6 +403,60 @@ pub fn set_cosmetic(path: &str) {
 
 pub fn cosmetic_path() -> Option<String> {
     COSMETIC.read().unwrap().clone()
+}
+
+// Sites left as they are (the app's file: a JSON array of hosts): nothing refused in a page there
+// (the blocklist's, the filters', their popup rules), nothing put in it or its frames (page.js,
+// notify.js, mpv's video, privacy.js, scriptlets). Read again as the app says it's changed, and by
+// page processes as their pages start, if it has.
+static UNBLOCKED: RwLock<Option<(String, Arc<HashSet<String>>)>> = RwLock::new(None);
+
+fn read_hosts(path: &str) -> HashSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect()
+}
+
+/// The sites left as they are: those in `path`, read now.
+pub fn set_unblocked(path: &str) {
+    *UNBLOCKED.write().unwrap() = Some((path.to_string(), Arc::new(read_hosts(path))));
+}
+
+pub fn unblocked_path() -> Option<String> {
+    UNBLOCKED.read().unwrap().as_ref().map(|(p, _)| p.clone())
+}
+
+// `url`'s host, lowercased ("" if it has none).
+fn host_of(url: &str) -> String {
+    let Some(rest) = url.split_once("://").map(|(_, r)| r) else { return String::new() };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') { host } else { host.split(':').next().unwrap_or(host) };
+    host.to_ascii_lowercase()
+}
+
+/// A page at `url` is left as it is (salir's side: its requests, its popups).
+pub fn unblocked(url: &str) -> bool {
+    UNBLOCKED.read().unwrap().as_ref().is_some_and(|(_, set)| !set.is_empty() && set.contains(&host_of(url)))
+}
+
+/// The same, in a page's process: the file at `path` (read again when it's changed).
+pub fn unblocked_in_page(path: &str, url: &str) -> bool {
+    thread_local! {
+        static READ: RefCell<Option<(String, Option<std::time::SystemTime>, HashSet<String>)>> = const { RefCell::new(None) };
+    }
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    READ.with(|r| {
+        let mut r = r.borrow_mut();
+        if !r.as_ref().is_some_and(|(p, t, _)| p == path && *t == mtime) {
+            *r = Some((path.to_string(), mtime, read_hosts(path)));
+        }
+        r.as_ref().is_some_and(|(_, _, set)| set.contains(&host_of(url)))
+    })
 }
 
 // Video Chromium can't play, played by mpv and drawn by salir (videolayer.rs; the page's side,
@@ -487,7 +558,7 @@ wrap_resource_request_handler! {
 
     impl ResourceRequestHandler {
         // (On CEF's IO thread: the list is shared, read-locked.)
-        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
+        fn on_before_resource_load(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
             let Some(request) = request else { return ReturnValue::CONTINUE };
             request.set_header_by_name(Some(&"DNT".into()), Some(&"1".into()), 1);
             request.set_header_by_name(Some(&"Sec-GPC".into()), Some(&"1".into()), 1);
@@ -500,9 +571,15 @@ wrap_resource_request_handler! {
             if source.is_empty() {
                 source = CefString::from(&request.referrer_url()).to_string();
             }
+            // (A site left as it is: the tab's, its address's; not the frame's the request's from,
+            // nor its first party, a frame's or its site's alone.)
+            let top = browser.and_then(|b| b.main_frame()).map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
+            if unblocked(&top) {
+                return ReturnValue::CONTINUE;
+            }
             let method = CefString::from(&request.method()).to_string();
             if blocked(&url) || filtered(&url, &source, request_type(request.resource_type()), &method) {
-                trace!("blocked {url}");
+                trace!("blocked {url} (for {source})");
                 return ReturnValue::CANCEL;
             }
             ReturnValue::CONTINUE
@@ -742,6 +819,9 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(Value::Object(d)) = m.get("notifications") {
         crate::notify::decide(Some(&browser), d);
+    }
+    if let Some(path) = str_of("unblocked") {
+        set_unblocked(path);
     }
     if let Some(e) = m.get("notificationEvent")
         && let (Some(id), Some(kind)) = (e.get("id").and_then(Value::as_str), e.get("type").and_then(Value::as_str))

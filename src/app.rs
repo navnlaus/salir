@@ -244,6 +244,7 @@ impl Win {
 struct EmbedLayer {
     id: u64,
     rect: Option<[f32; 4]>, // CSS pixels; None: not shown
+    told_shown: Option<bool>, // (a web view's: what its page was told, shown or hidden)
     wants_frame: bool,
     imp: Imp,
 }
@@ -579,8 +580,9 @@ impl App {
                                 page.resized();
                             }
                         }
-                        if rect.is_some() != e.rect.is_some() {
+                        if e.told_shown != Some(rect.is_some()) {
                             page.hidden(rect.is_none());
+                            e.told_shown = Some(rect.is_some());
                         }
                     }
                     e.rect = rect;
@@ -666,6 +668,9 @@ impl App {
             if let Some(path) = opt("cosmetic") {
                 crate::web::set_cosmetic(path);
             }
+            if let Some(path) = opt("unblocked") {
+                crate::web::set_unblocked(path);
+            }
             // (Only where salir can play it: libmpv there, Linux's GL so far.)
             #[cfg(target_os = "linux")]
             if opt("video") == Some("mpv") && crate::videolayer::available() {
@@ -736,7 +741,7 @@ impl App {
             return Err(format!("no embed \"{kind}\" (salir --plugin {kind}=path.so)"));
         };
         let w = self.windows.get_mut(&key).ok_or("no window")?;
-        w.embeds.push(EmbedLayer { id, rect: None, wants_frame: true, imp });
+        w.embeds.push(EmbedLayer { id, rect: None, told_shown: None, wants_frame: true, imp });
         Ok(())
     }
 

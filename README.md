@@ -159,7 +159,13 @@ decisions kept, every page told as it starts); a notification shown, `{notificat
 title, body, icon, tag, silent, requireInteraction}}` (the app's to show: the desktop's), closed by
 the page, `{notificationClose: {id}}`; its click or close, `{notificationEvent: {id, type}}` to the
 view. salir's replacements in pages (page.js's, video.js's, notify.js's) say they're native, as
-the page's own functions would. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
+the page's own functions would. `unblocked`: a JSON file of hosts (`["boards.4chan.org"]`), sites left
+as they are: in a tab whose address is one, nothing's refused (blocklist, filters, popup rules)
+and nothing's put in its pages or their frames (salir's scripts, scriptlets, elements hidden);
+every view's, read again as it's given again (`{unblocked: path}` to a view: the pages loaded
+after). A web view made while its element isn't shown (a tab opened behind) is hidden to its page
+(`visibilityState` "hidden", as a browser's tabs behind are) and sized as the window's largest
+web view shown, till its element's shown. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
 `SALIR_INJECT_TEST=none|nopage|nompv|noprivacy|nonotify`: what salir puts in web pages left out (is it what a
 site trips on?). `SALIR_TEST_EVAL=1`: a view's `{evalTest: {code, frame}}` runs a script in its
 frames whose address has `frame` in it (tests). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
