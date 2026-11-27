@@ -27,6 +27,63 @@
   }, "toString");
   Object.defineProperty(F, Symbol.for("salir.native"), { value: native, configurable: true });
 
+  // ---------------------------------------------------------------- logins
+
+  // A login submitted (a form with a password filled in: sent, Enter in it, its button clicked):
+  // its username and password, to the app (__salirLogin: salir adds the frame's origin; the app
+  // asks whether to keep them). A login field clicked (in the page's own frame): where it is,
+  // below it (the app offers the logins it has). A username asked for on a page of its own first
+  // (then the password: Google's), kept from then, in this page only.
+  const tellLogin = globalThis.__salirLogin;
+  delete globalThis.__salirLogin;
+  if (tellLogin && /^https?:$/.test(location.protocol)) {
+    const send = (m) => {
+      try {
+        tellLogin(JSON.stringify(m));
+      } catch { /* gone */ }
+    };
+    const shown = (el) => el.getClientRects().length > 0;
+    const userish = (el) => el instanceof HTMLInputElement && /^(text|email|tel|)$/.test(el.type) && shown(el);
+    const named = (el) => /user|e-?mail|login|account|ident|phone/i.test(`${el.name} ${el.id} ${el.autocomplete} ${el.getAttribute("aria-label") ?? ""} ${el.placeholder}`);
+    let username = "", last = "";
+    const userBefore = (pw) => {
+      const inputs = [...(pw.form ?? document).querySelectorAll("input")].filter((i) => userish(i) && i.value);
+      const before = inputs.filter((i) => i.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
+      return (before.at(-1) ?? inputs[0])?.value ?? "";
+    };
+    const submitted = (root) => {
+      const pw = [...(root?.querySelectorAll?.("input[type=password]") ?? [])].find((p) => shown(p) && p.value);
+      if (!pw) {
+        // (A username alone: its step's, kept for the password's.)
+        const u = [...(root?.querySelectorAll?.("input") ?? [])].find((i) => userish(i) && i.value && named(i));
+        if (u) username = u.value;
+        return;
+      }
+      const m = { kind: "submit", username: userBefore(pw) || username, password: pw.value };
+      const key = `${m.username}\n${m.password}`;
+      if (key === last) return;
+      last = key;
+      send(m);
+    };
+    const formOf = (el) => el?.form ?? el?.closest?.("form") ?? document;
+    addEventListener("submit", (e) => submitted(e.target), true);
+    addEventListener("keydown", (e) => e.isTrusted && e.key === "Enter" && e.target instanceof HTMLInputElement && submitted(formOf(e.target)), true);
+    addEventListener("click", (e) => {
+      const b = e.isTrusted && e.target.closest?.("button, input[type=submit], [role=button]");
+      if (b) submitted(formOf(b));
+    }, true);
+    if (window.top === window) {
+      addEventListener("click", (e) => {
+        const el = e.target;
+        if (!e.isTrusted || !(el instanceof HTMLInputElement)) return;
+        const field = el.type === "password" || (userish(el) && (named(el) || !!formOf(el).querySelector?.("input[type=password]")));
+        if (!field) return;
+        const r = el.getBoundingClientRect();
+        send({ kind: "field", x: r.left, y: r.bottom, width: r.width });
+      }, true);
+    }
+  }
+
   // ---------------------------------------------------------------- popunders
   const GESTURES = new Set(["click", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "auxclick"]);
   const wide = (t) => t === window || t === document || (t != null && (t === document.documentElement || t === document.body));

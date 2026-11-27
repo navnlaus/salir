@@ -137,6 +137,9 @@ pub const COPIED: &str = "salir-copied";
 /// refused); and its report of a popup it refused, to the browser process ([url]).
 pub const PAGE_JS: &str = include_str!("page.js");
 pub const POPUP_BLOCKED: &str = "salir-popup-blocked";
+/// A page's login (page.js: one submitted, its username and password; or a login field clicked):
+/// to the app, its frame's origin with it (not the page's word for it).
+pub const LOGIN: &str = "salir-login";
 
 pub const PRIVACY_JS: &str = "(() => { try { const nat = Function.prototype[Symbol.for('salir.native')] ?? ((f) => f); const d = (o, k, v) => Object.defineProperty(o, k, { get: nat(function () { return v; }, 'get ' + k), configurable: true, enumerable: true }); d(Navigator.prototype, 'doNotTrack', '1'); d(Navigator.prototype, 'globalPrivacyControl', true); } catch (e) {} })();";
 

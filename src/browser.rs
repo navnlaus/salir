@@ -310,6 +310,9 @@ wrap_render_process_handler! {
                     && let Some(mut f) = v8_value_create_function(Some(&"__salirPopupBlocked".into()), Some(&mut PopupBlockedFn::new()))
                 {
                     global.set_value_bykey(Some(&"__salirPopupBlocked".into()), Some(&mut f), V8Propertyattribute::default());
+                    if let Some(mut login) = v8_value_create_function(Some(&"__salirLogin".into()), Some(&mut LoginFn::new())) {
+                        global.set_value_bykey(Some(&"__salirLogin".into()), Some(&mut login), V8Propertyattribute::default());
+                    }
                     let (mut retval, mut exception) = (None, None);
                     context.eval(Some(&crate::web::PAGE_JS.into()), Some(&"salir://page.js".into()), 1, Some(&mut retval), Some(&mut exception));
                 }
@@ -362,6 +365,25 @@ wrap_v8_handler! {
             if let Some(mut message) = process_message_create(Some(&crate::web::POPUP_BLOCKED.into())) {
                 if let Some(args) = message.argument_list() {
                     args.set_string(0, Some(&url.as_str().into()));
+                }
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    // page.js's: a login (JSON), to the browser process (its frame's).
+    struct LoginFn;
+
+    impl V8Handler {
+        fn execute(&self, _name: Option<&CefString>, _object: Option<&mut V8Value>, arguments: Option<&[Option<V8Value>]>, _retval: Option<&mut Option<V8Value>>, _exception: Option<&mut CefString>) -> ::std::os::raw::c_int {
+            let text = arguments.and_then(|a| a.first()).and_then(|a| a.as_ref()).map(|v| CefString::from(&v.string_value()).to_string()).unwrap_or_default();
+            let Some(frame) = v8_context_get_current_context().and_then(|c| c.frame()) else { return 1 };
+            if let Some(mut message) = process_message_create(Some(&crate::web::LOGIN.into())) {
+                if let Some(args) = message.argument_list() {
+                    args.set_string(0, Some(&text.as_str().into()));
                 }
                 frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
             }
@@ -1047,6 +1069,22 @@ wrap_client! {
                 }
                 return 1;
             }
+            // A login (page.js): to the app, with its frame's origin and whether it's the page's own.
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::LOGIN {
+                let text = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
+                let (url, main) = frame.as_ref().map(|f| (CefString::from(&f.url()).to_string(), f.is_main() != 0)).unwrap_or_default();
+                let origin = web_origin(&url);
+                if let (Some(origin), Ok(mut login)) = (origin, serde_json::from_str::<serde_json::Value>(&text))
+                    && let Some(o) = login.as_object_mut()
+                {
+                    o.insert("origin".into(), origin.into());
+                    o.insert("main".into(), main.into());
+                    if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                        web.events.push(serde_json::json!({ "login": login }));
+                    }
+                }
+                return 1;
+            }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::POPUP_BLOCKED {
                 let url = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
                 trace!("popup refused (opened by a listener on the whole page): {url}");
@@ -1482,4 +1520,15 @@ fn cursor_icon(t: CursorType) -> CursorIcon {
         CursorType::MIDDLEPANNING => CursorIcon::AllScroll,
         _ => CursorIcon::Default,
     }
+}
+
+/// A web address's origin ("https://example.com:8443"), its login left out; None: not http(s).
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
