@@ -167,10 +167,21 @@
       return null;
     }
   }
+  // (A media file a page fetches (in ranges, to feed it to a Media Source: TikTok's player, an
+  // MP4's pieces), noted: no playlist, mpv's given that file.)
+  const media = []; // [{url, at}], the newest last
+  const fetched = (url, type) => {
+    if (!/^https?:/i.test(url ?? "")) return;
+    if (!/^(video|audio)\/(mp4|webm|x-matroska|mp2t)/i.test(type ?? "") && !/\.(mp4|m4s|m4v|webm)(\?|$)/i.test(url)) return;
+    const u = url.replace(/([?&])(range|bytes)=[^&]*&?/i, "$1").replace(/[?&]$/, "");
+    if (media.at(-1)?.url !== u) media.push({ url: u, at: performance.now() });
+    if (media.length > 20) media.shift();
+  };
   const XHR = XMLHttpRequest.prototype, xhrOpen = XHR.open;
   XHR.open = nat(function open(...args) {
     this.addEventListener("load", () => {
       try {
+        fetched(this.responseURL, this.getResponseHeader("content-type"));
         if (this.responseType === "" || this.responseType === "text") heard(this.responseURL, this.responseText);
       } catch { /* not text */ }
     });
@@ -180,6 +191,7 @@
   globalThis.fetch = nat(function fetch(...args) {
     return nativeFetch.apply(this, args).then((res) => {
       const type = res.headers.get("content-type") || "", size = Number(res.headers.get("content-length") || 0);
+      fetched(res.url, type);
       if (/mpegurl|dash\+xml|xml|text\/|octet-stream|^$/i.test(type) && !/video|audio|image/i.test(type) && (!size || size < 1 << 20)) res.clone().text().then((t) => heard(res.url, t), () => {});
       return res;
     });
@@ -197,12 +209,24 @@
     });
     MS.prototype.addSourceBuffer = nat(function addSourceBuffer(type) {
       if (supported(type) || !H264.test(String(type))) return add.call(this, type);
-      const url = playlist();
-      if (!url) throw new DOMException(`${type} isn't supported`, "NotSupportedError");
       // Its element: the one whose source is this Media Source's address.
       const at = [...sources].find(([, ms]) => ms.deref() === this)?.[0];
       const el = at && [...document.querySelectorAll("video"), ...[...roots].flatMap((r) => [...r.querySelectorAll("video")])].find((v) => nativeSrc.get.call(v) === at);
-      if (el && !players.has(el)) takeOver(el, url, true);
+      // mpv given its playlist (HLS, DASH); none, the media file the page's fetching (now, or in a
+      // moment: a player makes its buffers before it fetches), the newest since this buffer.
+      const url = playlist(), since = performance.now() - 2000;
+      if (url) {
+        if (el && !players.has(el)) takeOver(el, url, true);
+      } else if (el && !players.has(el)) {
+        players.set(el, null); // (taken: its file looked for)
+        const look = (n) => {
+          const m = [...media].reverse().find((x) => x.at >= since) ?? (n > 15 ? media.at(-1) : null);
+          if (m) return void (players.delete(el), takeOver(el, m.url, true));
+          if (n < 40) setTimeout(() => look(n + 1), 100);
+          else players.delete(el);
+        };
+        look(0);
+      }
       return stand(this, el);
     });
   }
