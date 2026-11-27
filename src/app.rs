@@ -1183,6 +1183,10 @@ fn web_input(w: &mut Win, event: &WindowEvent) -> bool {
             // The app's keys (a browser's Ctrl+L...): to the page, not the web page.
             let combo = key_combo(w.modifiers, &event.logical_key);
             let kept = shared.state.borrow().web.as_ref().is_some_and(|web| web.keys.contains(&combo));
+            // (Named keys only: F1, Enter...: never what's typed, a password perhaps.)
+            if down && matches!(event.logical_key, Key::Named(_)) {
+                trace!("window {}: web view {id}: key {combo}{}", w.id, if kept { " (the app's)" } else { "" });
+            }
             if kept {
                 if down {
                     tell_web(shared, json!({ "key": combo }));
