@@ -135,9 +135,12 @@
   const H264 = /avc1|avc3|mp4a|hev1|hvc1/i;
   const playlists = []; // [{url, master, at}], the newest last
   const heard = (url, text) => {
-    if (typeof text !== "string" || !text.startsWith("#EXTM3U") || !/^https?:/i.test(url)) return;
-    const master = text.includes("#EXT-X-STREAM-INF");
-    playlists.push({ url, master, variant: master ? variant(url, text) : null, at: performance.now() });
+    // (An HLS playlist, or a DASH manifest (an MPD: mpv plays it, its own choice of quality).)
+    if (typeof text !== "string" || !/^https?:/i.test(url)) return;
+    const dash = /^\s*(<\?xml[^>]*>\s*)?<MPD[\s>]/.test(text);
+    if (!text.startsWith("#EXTM3U") && !dash) return;
+    const master = dash || text.includes("#EXT-X-STREAM-INF");
+    playlists.push({ url, master, variant: master && !dash ? variant(url, text) : null, at: performance.now() });
     if (playlists.length > 20) playlists.shift();
   };
   // (A master playlist's best variant, given to mpv in its place: told the master, mpv's reader
@@ -177,7 +180,7 @@
   globalThis.fetch = nat(function fetch(...args) {
     return nativeFetch.apply(this, args).then((res) => {
       const type = res.headers.get("content-type") || "", size = Number(res.headers.get("content-length") || 0);
-      if (/mpegurl|text\/|octet-stream|^$/i.test(type) && !/video|audio|image/i.test(type) && (!size || size < 1 << 20)) res.clone().text().then((t) => heard(res.url, t), () => {});
+      if (/mpegurl|dash\+xml|xml|text\/|octet-stream|^$/i.test(type) && !/video|audio|image/i.test(type) && (!size || size < 1 << 20)) res.clone().text().then((t) => heard(res.url, t), () => {});
       return res;
     });
   });

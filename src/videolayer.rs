@@ -14,6 +14,8 @@
 //! mpv's state (STATE, every 100 ms) by the web view whose page it is (web.rs: WebState.videos).
 //! mpv opens http(s) addresses only (no files, no scripts, no config, no yt-dlp).
 
+use cef::rc::Rc as _;
+use cef::{wrap_cookie_visitor, CookieVisitor, ImplCookieVisitor, WrapCookieVisitor};
 use crate::gl::{Buffer, Gl};
 use crate::gpu::{Gpu, Layer};
 use std::collections::VecDeque;
@@ -231,9 +233,93 @@ pub struct Video {
     // Its key colour's edges in its page's last frame (found()): top, bottom (page pixels), and
     // whether each is the frame's own edge (cut there: not the element's).
     edges: Option<(f32, f32, bool, bool)>,
+    // Its page's cookies, for mpv (cookies()): loaded once they're there (or a moment's gone).
+    cookies: Option<Arc<CookieJar>>,
+    made: Instant,
+}
+
+// A page's profile's cookies, all of them (ffmpeg gives a request only those of its domain, as a
+// browser does: a video's server's, its segments' others'), in a file mpv reads (Netscape's form:
+// cookies-file), yours alone, in the runtime folder, gone with its video. Sites whose videos need
+// the page's cookies (TikTok's: 403 without its token; a logged-in site's) play.
+pub struct CookieJar {
+    lines: Mutex<Vec<String>>,
+    ready: std::sync::atomic::AtomicBool,
+    path: std::path::PathBuf,
+}
+
+impl CookieJar {
+    fn write(&self) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let lines = self.lines.lock().unwrap();
+        let ok = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&self.path).and_then(|mut f| {
+            f.write_all(b"# Netscape HTTP Cookie File\n")?;
+            for l in lines.iter() {
+                f.write_all(l.as_bytes())?;
+            }
+            Ok(())
+        });
+        if ok.is_ok() {
+            self.ready.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl Drop for CookieJar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+wrap_cookie_visitor! {
+    struct CollectCookies {
+        jar: Arc<CookieJar>,
+    }
+
+    impl CookieVisitor {
+        fn visit(&self, cookie: Option<&cef::Cookie>, count: ::std::os::raw::c_int, total: ::std::os::raw::c_int, _delete: Option<&mut ::std::os::raw::c_int>) -> ::std::os::raw::c_int {
+            if let Some(c) = cookie {
+                let domain = c.domain.to_string();
+                let clean = |t: String| t.replace(['\t', '\n', '\r'], "");
+                // (Seconds since 1970: CEF's are microseconds since 1601. None: the session's, 0.)
+                let expires = if c.has_expires != 0 { (c.expires.val / 1_000_000 - 11_644_473_600).max(1) } else { 0 };
+                let line = format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", clean(domain.clone()), if domain.starts_with('.') { "TRUE" } else { "FALSE" }, clean(c.path.to_string()), if c.secure != 0 { "TRUE" } else { "FALSE" }, expires, clean(c.name.to_string()), clean(c.value.to_string()));
+                self.jar.lines.lock().unwrap().push(line);
+            }
+            if count + 1 >= total {
+                self.jar.write();
+            }
+            1
+        }
+    }
 }
 
 impl Video {
+    /// Its page's cookies (its view's browser's profile's) asked for, for mpv (see CookieJar).
+    pub fn cookies(&mut self, browser: Option<&cef::Browser>) {
+        use cef::{ImplBrowser, ImplBrowserHost, ImplCookieManager, ImplRequestContext};
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let Some(manager) = browser.and_then(|b| b.host()).and_then(|h| h.request_context()).and_then(|c| c.cookie_manager(None)) else { return };
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        // (Those a salir that's gone left (killed: not tidied), taken away, once.)
+        static TIDIED: std::sync::Once = std::sync::Once::new();
+        TIDIED.call_once(|| {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(pid) = name.strip_prefix("salir-mpv-cookies-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else { continue };
+                if pid != std::process::id() && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        });
+        let path = dir.join(format!("salir-mpv-cookies-{}-{}.txt", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let jar = Arc::new(CookieJar { lines: Mutex::new(vec![]), ready: false.into(), path });
+        let mut visitor = CollectCookies::new(jar.clone());
+        if manager.visit_all_cookies(Some(&mut visitor)) != 0 {
+            self.cookies = Some(jar);
+        }
+    }
     /// mpv for `url` (http(s) only), its sound playing from here, its picture drawn once there's a
     /// GL context (draw()).
     pub fn new(frame: &str, id: i32, url: &str, referrer: &str, agent: &str, languages: &str) -> Option<Video> {
@@ -313,7 +399,7 @@ impl Video {
                 std::thread::Builder::new().name("salir-mpv-state".into()).spawn(move || state_thread(h, shared)).ok()
             };
             trace!("mpv video {id}: {url}");
-            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, page_volume: 100.0, page_mute: false, tab_volume: 1.0, tab_muted: false, refresh_ms: 1000.0 / 60.0, error: None, edges: None })
+            Some(Video { frame: frame.to_string(), id, mpv, url: cstr(url), render: std::ptr::null_mut(), gl: None, shared, state_thread, place: None, buffers: vec![], next: 0, shown: None, sent: 0, last_frame: None, fps: 0.0, page_volume: 100.0, page_mute: false, tab_volume: 1.0, tab_muted: false, refresh_ms: 1000.0 / 60.0, error: None, edges: None, cookies: None, made: Instant::now() })
         }
     }
 
@@ -403,6 +489,20 @@ impl Video {
         if self.render.is_null() {
             if self.error.is_some() {
                 return;
+            }
+            // (Its page's cookies first (see CookieJar), for a moment at most: none, none come.)
+            if let Some(jar) = &self.cookies {
+                let ready = jar.ready.load(std::sync::atomic::Ordering::Acquire);
+                if !ready && self.made.elapsed() < Duration::from_millis(500) {
+                    return;
+                }
+                if ready {
+                    let path = jar.path.to_string_lossy().into_owned();
+                    unsafe {
+                        (l.set_option_string)(self.mpv, c"cookies".as_ptr(), c"yes".as_ptr());
+                        (l.set_option_string)(self.mpv, c"cookies-file".as_ptr(), cstr(&path).as_ptr());
+                    }
+                }
             }
             gl.make_current();
             let mut init = GlInitParams { get_proc_address: gl_proc, ctx: std::ptr::null_mut() };
@@ -702,11 +802,13 @@ fn state_thread(mpv: Handle, shared: Arc<Shared>) {
 #[allow(clippy::too_many_arguments)]
 pub fn message(shared: &crate::browser::Shared, frame: &str, op: &str, id: i32, a: &str, b: &str, c: &str, d: &str) {
     let mut st = shared.state.borrow_mut();
+    let browser = st.browser.clone();
     let Some(web) = &mut st.web else { return };
     let found = web.videos.iter().position(|v| v.frame == frame && v.id == id);
     match (op, found) {
         ("create", None) => {
             if let Some(mut v) = Video::new(frame, id, a, b, c, d) {
+                v.cookies(browser.as_ref());
                 v.tab_audio(web.volume.unwrap_or(1.0), web.muted);
                 web.videos.push(v);
                 st.painted = true; // (drawn: its renderer made there)
