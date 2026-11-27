@@ -27,6 +27,10 @@
 //!              in them or their frames (salir's scripts, scriptlets, elements hidden); every
 //!              view's, read again when it's given again (an option, or a message: a page
 //!              loaded after it, as it is now)
+//!   autoplay   a file of sites whose pages may play sound at once, a JSON array of hosts: each
+//!              page of theirs given the user's activation as it starts (as if clicked: what
+//!              Chromium's autoplay policy asks first); every view's, read again as it's given
+//!              again (an option, or a message: {autoplay: path})
 //!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in salir, drawn
 //!              where the page's own <video> is (videolayer.rs; the page's side, mpvvideo.rs):
 //!              every view's
@@ -488,6 +492,20 @@ fn host_of(url: &str) -> String {
     host.to_ascii_lowercase()
 }
 
+// Sites whose pages may play sound at once (the app's file, a JSON array of hosts, as UNBLOCKED's):
+// each page of theirs, as it starts, given the user's activation (DevTools' Runtime.evaluate,
+// userGesture: as if clicked), which Chromium's autoplay policy asks of a page before its sound.
+static AUTOPLAY: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
+
+/// The sites that may play sound at once: those in `path`, read now.
+pub fn set_autoplay(path: &str) {
+    *AUTOPLAY.write().unwrap() = Some(Arc::new(read_hosts(path)));
+}
+
+fn autoplay(url: &str) -> bool {
+    AUTOPLAY.read().unwrap().as_ref().is_some_and(|set| set.contains(&host_of(url)))
+}
+
 /// A page at `url` is left as it is (salir's side: its requests, its popups).
 pub fn unblocked(url: &str) -> bool {
     UNBLOCKED.read().unwrap().as_ref().is_some_and(|(_, set)| !set.is_empty() && set.contains(&host_of(url)))
@@ -667,7 +685,15 @@ wrap_load_handler! {
         }
 
         // (A frame starting a page, the view's volume not 1: its media scaled, before its scripts.)
-        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+            // (A site that may play sound at once: its page as if clicked, as it starts.)
+            if let (Some(f), Some(h)) = (frame.as_ref(), browser.as_ref().and_then(|b| b.host()))
+                && f.is_main() == 1
+                && autoplay(&CefString::from(&f.url()).to_string())
+            {
+                let message = json!({ "id": 900_500, "method": "Runtime.evaluate", "params": { "expression": "void 0", "userGesture": true } }).to_string();
+                h.send_dev_tools_message(Some(message.as_bytes()));
+            }
             let volume = self.shared.state.borrow().web.as_ref().and_then(|w| w.volume).filter(|v| *v < 1.0);
             if let (Some(volume), Some(f)) = (volume, frame) {
                 f.execute_java_script(Some(&format!("{VOLUME_JS}({volume})").as_str().into()), None, 0);
@@ -879,6 +905,9 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(path) = str_of("unblocked") {
         set_unblocked(path);
+    }
+    if let Some(path) = str_of("autoplay") {
+        set_autoplay(path);
     }
     // A DevTools call to its page ({"cdp": {method, params}}: Network.setCookies, say); its answer
     // not told.
