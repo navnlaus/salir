@@ -305,7 +305,7 @@ pub fn watch_color_scheme() {
     if let Ok(out) = read.as_ref() && out.status.success() {
         SCHEME.store(scheme_of(&String::from_utf8_lossy(&out.stdout)), Ordering::Relaxed);
     }
-    trace!("color scheme {}", SCHEME.load(Ordering::Relaxed));
+    eprintln!("salir: light or dark: {} (the desktop's)", ["not known", "light", "dark"][SCHEME.load(Ordering::Relaxed) as usize]);
     std::thread::spawn(|| {
         use std::io::BufRead;
         let Ok(mut child) = std::process::Command::new("gsettings")
@@ -321,16 +321,19 @@ pub fn watch_color_scheme() {
     });
 }
 
-/// `ctx` given the desktop's scheme (if known, and it hasn't it).
+/// `ctx` given the desktop's scheme (if known).
 pub fn color_scheme(ctx: &RequestContext) {
     let variant = match SCHEME.load(Ordering::Relaxed) {
         1 => ColorVariant::LIGHT,
         2 => ColorVariant::DARK,
         _ => return,
     };
-    if ctx.chrome_color_scheme_mode() != variant {
-        ctx.set_chrome_color_scheme(variant, 0);
+    // (Set even if it says it has it: its mode may be the portal's, its pages' still light.)
+    let was = ctx.chrome_color_scheme_mode();
+    if was != variant {
+        eprintln!("salir: light or dark: a profile's {:?} made {:?}", was.as_ref(), variant.as_ref());
     }
+    ctx.set_chrome_color_scheme(variant, 0);
 }
 
 /// (UI thread, each turn of the loop:) the desktop's scheme changed: every profile given it.
@@ -338,7 +341,7 @@ pub fn color_scheme_changed() {
     if !SCHEME_CHANGED.swap(false, Ordering::Relaxed) {
         return;
     }
-    trace!("color scheme now {}", SCHEME.load(Ordering::Relaxed));
+    eprintln!("salir: light or dark: now {} (the desktop's changed)", ["not known", "light", "dark"][SCHEME.load(Ordering::Relaxed) as usize]);
     if let Some(ctx) = request_context_get_global_context() {
         color_scheme(&ctx);
     }
