@@ -284,6 +284,17 @@ static ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 // ---------------------------------------------------------------- light or dark
 
+trait ParentDeath {
+    fn pre_exec_parent_death(&mut self) -> &mut Self;
+}
+impl ParentDeath for std::process::Command {
+    fn pre_exec_parent_death(&mut self) -> &mut Self {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl only, async-signal-safe.
+        unsafe { self.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }) }
+    }
+}
+
 // The desktop's light or dark (GNOME's color-scheme, as Omarchy's themes set it; $SALIR_COLOR_SCHEME:
 // "dark", "light"), given to every profile (pages' prefers-color-scheme, Chrome's own UI), and
 // again as it changes. (A Chromium built without GTK (Arch's CEF) doesn't follow it itself.)
@@ -310,7 +321,10 @@ pub fn watch_color_scheme() {
         use std::io::BufRead;
         let Ok(mut child) = std::process::Command::new("gsettings")
             .args(["monitor", "org.gnome.desktop.interface", "color-scheme"])
-            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else { return };
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
+            // (Gone with salir: it never notices by itself.)
+            .pre_exec_parent_death()
+            .spawn() else { return };
         let Some(out) = child.stdout.take() else { return };
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             let s = scheme_of(&line);
@@ -319,6 +333,11 @@ pub fn watch_color_scheme() {
             }
         }
     });
+}
+
+/// Whether the desktop's dark (as it was read).
+pub fn desktop_dark() -> bool {
+    SCHEME.load(Ordering::Relaxed) == 2
 }
 
 /// `ctx` given the desktop's scheme (if known).

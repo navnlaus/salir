@@ -116,6 +116,12 @@ wrap_app! {
             for switch in ["disable-chrome-login-prompt", "no-startup-window", "noerrdialogs", "hide-crash-restore-bubble", "disable-session-crashed-bubble", "disable-background-networking", "disable-component-update", "disable-domain-reliability", "disable-client-side-phishing-detection", "no-pings", "disable-sync"] {
                 command_line.append_switch(Some(&switch.into()));
             }
+            // (The desktop dark as salir starts: every page told so, whatever this Chromium's own
+            // way of knowing (a build without GTK, Arch's: its pages light in a desktop session,
+            // the profiles' scheme set or not).)
+            if crate::web::desktop_dark() {
+                command_line.append_switch(Some(&"force-dark-mode".into()));
+            }
             // Chrome's features that reach Google anyway: the Optimization Guide installs its
             // on-device AI models' manifest (a component, on demand: --disable-component-update
             // doesn't stop that); the clock checked against Google's; AI Mode's eligibility asked.
