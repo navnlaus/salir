@@ -402,7 +402,6 @@ impl App {
     // What the pages did since last looked at: what they said, their titles and cursors, closed.
     fn read_pages(&mut self) {
         let keys: Vec<u64> = self.windows.keys().copied().collect();
-        let mut wants_gl = false; // (a web view's video to draw: GL made for it)
         for key in keys {
             let Some(w) = self.windows.get_mut(&key) else { continue };
             let (messages, title, cursor, popups, painted, closed, error, fullscreen) = {
@@ -438,9 +437,6 @@ impl App {
             let mut told = vec![];
             for e in &mut w.embeds {
                 let Imp::Web { shared, cursor, page, .. } = &mut e.imp else { continue };
-                #[cfg(target_os = "linux")]
-                let browser = page.browser(); // (before its state's borrowed: it reads it)
-                #[cfg(not(target_os = "linux"))]
                 let _ = page;
                 let mut st = shared.state.borrow_mut();
                 // (A scroll offset no frame's followed: the last frame's, its videos drawn by it.)
@@ -448,31 +444,6 @@ impl App {
                     st.shown_scroll = st.scroll;
                     if let Some(window) = &window {
                         window.request_redraw();
-                    }
-                }
-                // Its videos (videolayer.rs): drawn again for a new frame; their state to their page.
-                #[cfg(target_os = "linux")]
-                if let Some(web) = &mut st.web {
-                    use cef::{ImplBrowser, ImplFrame, ImplListValue, ImplProcessMessage};
-                    for v in &mut web.videos {
-                        if v.wants_frame() {
-                            if let Some(window) = &window {
-                                window.request_redraw();
-                            }
-                            wants_gl = true;
-                        }
-                        if let Some((state, stats)) = v.news()
-                            && let Some(b) = &browser
-                            && let Some(f) = b.frame_by_identifier(Some(&v.frame.as_str().into()))
-                            && let Some(mut msg) = cef::process_message_create(Some(&crate::videolayer::STATE.into()))
-                        {
-                            if let Some(a) = msg.argument_list() {
-                                a.set_int(0, v.id);
-                                a.set_string(1, Some(&state.as_str().into()));
-                                a.set_string(2, Some(&stats.as_str().into()));
-                            }
-                            f.send_process_message(cef::ProcessId::RENDERER, Some(&mut msg));
-                        }
                     }
                 }
                 if std::mem::replace(&mut st.painted, false) {
@@ -494,6 +465,7 @@ impl App {
                 if let Some(web) = &mut st.web {
                     if let Some(id) = browser_id {
                         web.events.extend(crate::web::take_auth_asks(id));
+                        web.events.extend(crate::web::take_media(id)); // (videos its requests brought: web.rs)
                     }
                     told.extend(std::mem::take(&mut web.events).into_iter().map(|m| (e.id, m)));
                 }
@@ -545,14 +517,6 @@ impl App {
                 self.remove(key);
             }
         }
-            #[cfg(target_os = "linux")]
-        if wants_gl && self.gl.is_none()
-            && let Err(e) = self.gl()
-        {
-            eprintln!("salir: no OpenGL for web views' videos: {e}");
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = wants_gl;
     }
 
     fn remove(&mut self, key: u64) {
@@ -724,11 +688,6 @@ impl App {
             if let Some(path) = opt("userscripts") {
                 crate::userscripts::set(path);
             }
-            // (Only where salir can play it: libmpv there, Linux's GL so far.)
-            #[cfg(target_os = "linux")]
-            if opt("video") == Some("mpv") && crate::videolayer::available() {
-                crate::web::set_mpv_video(true);
-            }
             if let Some(identity) = options.get("identity").filter(|v| v.is_object()) {
                 crate::web::set_identity(identity.clone());
             }
@@ -868,30 +827,9 @@ impl App {
                     // Its page where its element is (and its popup, a <select>'s list, over it).
                     let mut st = shared.state.borrow_mut();
                     let popup_at = st.popup_rect.zip(px).map(|([x, y, _, _], r)| [r[0] + x as f32 * scale, r[1] + y as f32 * scale]);
-                    let page_size = st.page.as_ref().map_or((1, 1), |(t, _)| (t.width(), t.height()));
-                    // Its videos (videolayer.rs) under it, where they are; its key colour clear there.
-                    let mut keys = vec![];
-                    let mut videos = false;
-                    // (CEF's scroll offset: CSS pixels; the page's, times the screen's scale.)
-                    #[cfg(target_os = "linux")]
-                    let scroll = ((st.shown_scroll.0 as f32) * scale, (st.shown_scroll.1 as f32) * scale);
-                    #[cfg(target_os = "linux")]
-                    let moving = st.scrolled_at.is_some_and(|t| t.elapsed() < browser::SCROLLING);
-                    #[cfg(target_os = "linux")]
-                    let refresh_ms = 1000.0 / st.frame_rate.max(1) as f64;
-                    #[cfg(target_os = "linux")]
-                    if let (Some(web), Some(gl)) = (&mut st.web, &gl) {
-                        let view = px.map(|r| [r[0], r[1], page_size.0 as f32, page_size.1 as f32]);
-                        for v in &mut web.videos {
-                            v.refresh_ms = refresh_ms;
-                            v.draw(gl, &gpu, view, page_size, scroll, moving, (ww, wh), &mut keys);
-                        }
-                        videos = !web.videos.is_empty();
-                    }
                     if let Some((t, l)) = &mut st.page {
                         let at = px.map(|r| [r[0], r[1], t.width() as f32, t.height() as f32]);
                         l.put(&gpu.queue, at, (ww, wh), false);
-                        l.set_keys(&gpu.queue, &keys, videos);
                     }
                     if let Some((t, l)) = &mut st.popup {
                         let at = popup_at.map(|[x, y]| [x, y, t.width() as f32, t.height() as f32]);
@@ -980,12 +918,6 @@ impl App {
             match &e.imp {
                 Imp::Web { .. } => {
                     if let Some(st) = webs.next() {
-                        #[cfg(target_os = "linux")]
-                        if let Some(web) = &st.web {
-                            for v in &web.videos {
-                                layers.extend(v.layers());
-                            }
-                        }
                         layers.extend(st.page.as_ref().map(|(_, l)| l));
                         layers.extend(st.popup.as_ref().map(|(_, l)| l));
                     }
@@ -1000,23 +932,9 @@ impl App {
         if let Some(surface) = &w.surface {
             gpu.compose(surface, w.background, &layers);
         }
-        // (Shown: its videos' mpv told, for its timing.)
-        #[cfg(target_os = "linux")]
-        for st in webs_all(&w.embeds) {
-            if let Some(web) = &st.web {
-                for v in &web.videos {
-                    v.swapped();
-                }
-            }
-        }
     }
 }
 
-// Its web views' states.
-#[cfg(target_os = "linux")]
-fn webs_all(embeds: &[EmbedLayer]) -> Vec<std::cell::Ref<'_, browser::PageState>> {
-    embeds.iter().filter_map(|e| if let Imp::Web { shared, .. } = &e.imp { Some(shared.state.borrow()) } else { None }).collect()
-}
 
 fn close(w: &mut Win) {
     if w.closing {

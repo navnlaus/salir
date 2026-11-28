@@ -131,64 +131,14 @@ navigator's, alike; a view is made blank, given it, then its address). Web views
 `DNT: 1` and `Sec-GPC: 1`, refuse third parties' cookies and show WebRTC the public address
 only; their cookies are written to disk as pages load (and every 30 s); copy, cut and paste
 are the app's (`{copy}` → `{copied: text}`, `{paste: text}`), Chromium's clipboard not
-reaching the desktop's. salir closes as its windows' close buttons would on SIGTERM. `video: "mpv"`: video Chromium can't play here (H.264, HLS's, HEVC: CEF's
-builds have no such codecs) played by libmpv in salir's own process and drawn by salir where
-the page's `<video>` is ([src/videolayer.rs](src/videolayer.rs); the page's side,
-[src/mpvvideo.rs](src/mpvvideo.rs), [src/video.js](src/video.js)): the element shows one frame
-of a key colour (magenta) and says where it is, salir draws mpv's picture under the page there,
-and the page's pixels of that colour drawn clear: the site's controls over the video still over
-it, its grey see-through ones (a control bar's shadow, white icons, text) blended with it. The
-element answers as Chromium's would (play, pause, currentTime, its events: mpv's state, told
-every 100 ms), so the site's player, controls and CSS work as ever; any `<video>`, whenever it
-comes. Decoded on the GPU (NVDEC, VA-API: mpv's choice), rendered by mpv's OpenGL renderer in
-salir's GL context into buffers wgpu draws from (no copy), at the window's next refresh after
-each frame's due: the page's thread isn't in the way (a busy page, Twitch's scripts holding it
-30 to 300 ms at a time, held each frame given to it). A live stream's as browsers have it: its
-duration Infinity (Twitch's player paused one that had an end). The stats overlay lists the last
-minute's stutters (a new frame drawn later than the video's cadence allows); `SALIR_MPV_DEBUG=1`,
-each told on stderr too. Popups: the filter lists' popup rules
-(`$popup`: [src/popups.rs](src/popups.rs); adblock-rust leaves them out) refuse a popup to an ad's
-address, as it's opened or as it goes there; and every web page is given first
-([src/page.js](src/page.js)) a guard against popunders: a tab or window opened while a listener
-for clicks on the whole page runs (window, document, body: an ad script's, opening at the page's
-first clicks) isn't opened; one opened by a link clicked, or a button's own listener, is. Either
-way the app's told (`{popupBlocked: {url, why}}`: it can offer it). Web notifications
-([src/notify.js](src/notify.js), [src/notify.rs](src/notify.rs): Chromium shows none here) are
-the app's: a page asking (`Notification.requestPermission`) tells it `{notificationAsk: {origin}}`,
-its answer `{notifications: {origin: true | false | null}}` (also an option as the view's made: the
-decisions kept, every page told as it starts); a notification shown, `{notification: {id, origin,
-title, body, icon, tag, silent, requireInteraction}}` (the app's to show: the desktop's), closed by
-the page, `{notificationClose: {id}}`; its click or close, `{notificationEvent: {id, type}}` to the
-view. salir's replacements in pages (page.js's, video.js's, notify.js's) say they're native, as
-the page's own functions would. `unblocked`: a JSON file of hosts (`["boards.4chan.org"]`), sites left
-as they are: in a tab whose address is one, nothing's refused (blocklist, filters, popup rules)
-and nothing's put in its pages or their frames (salir's scripts, scriptlets, elements hidden);
-every view's, read again as it's given again (`{unblocked: path}` to a view: the pages loaded
-after). A web view made while its element isn't shown (a tab opened behind) is hidden to its page
-(`visibilityState` "hidden", as a browser's tabs behind are) and sized as the window's largest
-web view shown, till its element's shown. `SALIR_REQUESTS=1`: each web request, as it's done, on stderr (status, size, kind);
-`SALIR_INJECT_TEST=none|nopage|nompv|noprivacy|nonotify`: what salir puts in web pages left out (is it what a
-site trips on?). `SALIR_TEST_EVAL=1`: a view's `{evalTest: {code, frame}}` runs a script in its
-frames whose address has `frame` in it (tests). `SALIR_MPV_SYNC=display`: frames timed by the screen's refreshes (mpv's
-display sync), not by the sound. Its place is told in the page's pixels (its zoom too); a frame's
-video, another site's too, placed by its parents (each tells the frame under it where it is:
-postMessage, unseen by the page's own listeners). As the page scrolls (Chromium's compositor, at
-once; the page's script a frame or two later) it's moved with the scroll CEF tells, and, while
-scrolling, to where its key colour's edges are found in each frame painted (a few columns of it
-read back); the key colour itself anywhere else on such a page drawn clear (a box scrolled, an
-animation: a gap for a frame, not pink). mpv asks as a browser does: the page's languages (Accept-Language, as Chrome has them: "en-US,en;q=0.9";
-some servers refuse a request without, a bot's), its user agent, the frame as referrer; an HLS
-playlist's pieces whatever they're named (some disguised: ".image" on an image host). A player that feeds its own HLS stream to the element in
-pieces (hls.js: Media Source) in H.264 is told it can (the playlist it fetched noted), given
-stand-ins for its H.264 buffers (taking what's appended, playing nothing), and mpv plays the
-playlist into the element (not on YouTube: its VP9 and AV1 Chromium plays). The element's poster shown till mpv has the video's
-size; its picture-in-picture refused, and the video drawn into a canvas nothing (its frame here
-is the key colour). Off-screen pages (composited windows', web views') run at their screen's
-refresh rate (Chromium's own is 60), set as the window's shown and when it moves. The app's `{videoStats: true}`:
-the last right-clicked video's numbers over it (fps, drops, late frames, decoder, bitrate,
-buffer). Not yet: video a site's script feeds in pieces (Media Source Extensions; but Twitch's
-and Kick's player, given none, gives its HLS stream), DRM. [src/web.rs](src/web.rs)
-has the rest.
+reaching the desktop's. salir closes as its windows' close buttons would on SIGTERM. The videos a page plays are found as it fetches them ([src/media.rs](src/media.rs),
+[src/media.js](src/media.js), run in each frame before its scripts) and told the app,
+`{media: {frame, url, main, items}}`, each item `{url, kind: "hls" | "dash" | "file", variants?,
+type?, size?}`: an HLS playlist (a master's variants, the best first; a media playlist no master
+names), a DASH manifest, a whole media file (by its type, or its first bytes whatever it's named:
+MP4's `ftyp`, WebM's EBML; not a piece of one, a range's), a `<video>`'s own address. A right-click
+on a video whose source is a Media Source gives the context menu the page's playlist as its
+address.
 
 And messages with the app:
 

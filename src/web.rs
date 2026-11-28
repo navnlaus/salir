@@ -30,9 +30,6 @@
 //!   userscripts the app's userscripts, a JSON file: [{name, matches: [pattern], frames, code}]: each
 //!              run in the pages it matches as they start ("*": anything; userscripts.rs); every
 //!              view's, read again in a page's process when it's changed
-//!   video      "mpv": video Chromium can't play (H.264, HLS's) played by mpv in salir, drawn
-//!              where the page's own <video> is (videolayer.rs; the page's side, mpvvideo.rs):
-//!              every view's
 //!
 //! Messages from the view: {"address": url} {"title": text} {"icons": [url]}
 //! {"loading": bool, "back": bool, "forward": bool} {"progress": 0..1} {"status": text}
@@ -56,7 +53,7 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
-//! {"volume": 0..1} (its sound: its pages' media, and mpv's video; with "mute", every view's own)
+//! {"volume": 0..1} (its sound: its pages' media; with "mute", every view's own)
 //! {"unblocked": path} (the file of sites left as they are, changed: read again)
 //! {"cdp": {method, params}} (a DevTools call to its page, Network.setCookies say: its answer not told)
 //! {"notifications": {origin: bool | null}} {"notificationEvent": {id, type}} (web
@@ -86,7 +83,8 @@ pub struct WebState {
     pub cdp_observer: Option<Registration>,
     /// Its address, loaded once it's made (it's made blank: created()).
     pub start: Option<String>,
-    /// The video mpv plays that a right-click was just over (mpvvideo.rs), and when.
+    /// The address of the video a right-click was just over, where Chromium has none (media.js: its
+    /// page's playlist), and when.
     pub video_note: Option<(String, Instant)>,
     /// Downloads handed to the app ("handOff"), and those it's asked for here itself ({download}).
     pub hand_off: bool,
@@ -97,11 +95,9 @@ pub struct WebState {
     pub discarded: bool,
     /// The page that opened it, if it's a popup (its address: the lists' popup rules, as it goes on).
     pub opened_by: Option<String>,
-    /// Its page's videos mpv plays, drawn by salir where they are (videolayer.rs).
     #[cfg(target_os = "linux")]
-    pub videos: Vec<crate::videolayer::Video>,
     /// Its volume, 0 to 1 (None: 1), and muted: the app's ({"volume"}, {"mute"}); Chromium's sound
-    /// and its pages' media (volume.js), mpv's video's (videolayer.rs).
+    /// and its pages' media (volume.js).
     pub volume: Option<f64>,
     pub muted: bool,
     /// Its page's process (the renderer's pid), as last told the app ({"process": {pid}}).
@@ -472,7 +468,6 @@ pub fn extra_info() -> Option<DictionaryValue> {
     if let Some(path) = cosmetic_path() {
         d.set_string(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
     }
-    d.set_bool(Some(&crate::mpvvideo::SWITCH.into()), mpv_video() as i32);
     d.set_string(Some(&crate::notify::SWITCH.into()), Some(&crate::notify::decided().as_str().into()));
     if let Some(path) = unblocked_path() {
         d.set_string(Some(&UNBLOCKED_SWITCH.into()), Some(&path.as_str().into()));
@@ -609,18 +604,6 @@ pub fn unblocked_in_page(path: &str, url: &str) -> bool {
     })
 }
 
-// Video Chromium can't play, played by mpv and drawn by salir (videolayer.rs; the page's side,
-// mpvvideo.rs): for page processes started from now on.
-static MPV_VIDEO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_mpv_video(on: bool) {
-    MPV_VIDEO.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn mpv_video() -> bool {
-    MPV_VIDEO.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 // adblock-rust's names for a request's kind.
 fn request_type(t: ResourceType) -> &'static str {
     match t {
@@ -738,6 +721,168 @@ pub fn take_auth_asks(browser: i32) -> Vec<Value> {
     mine.into_iter().map(|(_, v)| v).collect()
 }
 
+// ---------------------------------------------------------------- videos found on the network
+
+// The videos a page plays, as its requests bring them (any of its frames', its workers' too: a
+// player fetching its playlists in a worker, Twitch's, unseen by media.js): an HLS playlist (its
+// text read as it comes, passed on as it is: a master's variants, the best first; a media
+// playlist no master named), a DASH manifest, a whole media file (by its type; not a range's
+// piece). Found on CEF's IO thread: kept by browser (MEDIA_FOUND), taken with its view's events
+// on the UI thread ({media: {frame: "network", items}}, media.rs's form).
+static MEDIA_FOUND: Mutex<Vec<(i32, Value)>> = Mutex::new(Vec::new());
+// A playlist's text as it comes, by request (its filter's; read as it completes).
+static MEDIA_TEXT: Mutex<Option<HashMap<u64, Arc<Mutex<Vec<u8>>>>>> = Mutex::new(None);
+// Each browser's: a master's parts (its variants', renditions'), not offered alone; what's been told.
+static MEDIA_SEEN: Mutex<Option<HashMap<i32, (HashSet<String>, HashSet<String>)>>> = Mutex::new(None);
+
+fn playlist_like(url: &str, mime: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let mime = mime.to_ascii_lowercase();
+    if mime.contains("mpegurl") || path.ends_with(".m3u8") {
+        Some("hls")
+    } else if mime.contains("dash+xml") || path.ends_with(".mpd") {
+        Some("dash")
+    } else {
+        None
+    }
+}
+
+fn media_file(url: &str, mime: &str) -> bool {
+    let mime = mime.to_ascii_lowercase();
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    ["video/mp4", "video/webm", "video/x-matroska", "video/quicktime", "video/x-m4v", "video/ogg"].iter().any(|m| mime.starts_with(m))
+        || [".mp4", ".m4v", ".webm", ".mkv", ".mov"].iter().any(|e| path.ends_with(e))
+}
+
+// (Told the app, once each.)
+fn media_found(browser: i32, item: Value) {
+    let url = item["url"].as_str().unwrap_or_default().to_string();
+    let mut seen = MEDIA_SEEN.lock().unwrap();
+    let (parts, told) = seen.get_or_insert_with(HashMap::new).entry(browser).or_default();
+    if parts.contains(&url) || !told.insert(url) {
+        return;
+    }
+    MEDIA_FOUND.lock().unwrap().push((browser, item));
+}
+
+// An HLS playlist's text: a master's variants (and its parts noted), or a media playlist.
+fn hls_found(browser: i32, url: &str, text: &str) {
+    if !text.starts_with("#EXTM3U") {
+        return;
+    }
+    if !text.contains("#EXT-X-STREAM-INF") {
+        return media_found(browser, json!({ "url": url, "kind": "hls", "at": now_ms() }));
+    }
+    let abs = |u: &str| join_url(url, u.trim());
+    let lines: Vec<&str> = text.lines().collect();
+    let mut variants = vec![];
+    let mut parts = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("#EXT-X-MEDIA:")
+            && let Some(u) = line.split("URI=\"").nth(1).and_then(|r| r.split('"').next()).and_then(abs)
+        {
+            parts.push(u);
+        }
+        if !line.starts_with("#EXT-X-STREAM-INF:") {
+            continue;
+        }
+        let Some(u) = lines[i + 1..].iter().find(|l| !l.trim().is_empty() && !l.starts_with('#')).and_then(|l| abs(l)) else { continue };
+        let attr = |k: &str| line.split([':', ',']).find_map(|a| a.strip_prefix(k)).map(str::to_string);
+        let (w, h) = attr("RESOLUTION=").and_then(|r| r.split_once('x').map(|(w, h)| (w.parse().unwrap_or(0), h.parse().unwrap_or(0)))).unwrap_or((0u32, 0u32));
+        variants.push(json!({ "url": u, "bandwidth": attr("BANDWIDTH=").and_then(|b| b.parse::<u64>().ok()).unwrap_or(0), "width": w, "height": h }));
+        parts.push(u);
+    }
+    variants.sort_by_key(|v| std::cmp::Reverse((v["height"].as_u64().unwrap_or(0), v["bandwidth"].as_u64().unwrap_or(0))));
+    {
+        let mut seen = MEDIA_SEEN.lock().unwrap();
+        let (known, _) = seen.get_or_insert_with(HashMap::new).entry(browser).or_default();
+        known.extend(parts);
+    }
+    media_found(browser, json!({ "url": url, "kind": "hls", "variants": variants, "at": now_ms() }));
+}
+
+// `u` as an address, against `base` (a playlist's: its entries, absolute, rooted, or beside it).
+fn join_url(base: &str, u: &str) -> Option<String> {
+    if u.is_empty() {
+        return None;
+    }
+    if u.starts_with("http://") || u.starts_with("https://") {
+        return Some(u.to_string());
+    }
+    let (scheme, rest) = base.split_once("://")?;
+    if let Some(r) = u.strip_prefix("//") {
+        return Some(format!("{scheme}://{r}"));
+    }
+    let host = rest.split('/').next()?;
+    if u.starts_with('/') {
+        return Some(format!("{scheme}://{host}{u}"));
+    }
+    let path = rest.split(['?', '#']).next()?;
+    let dir = &path[..path.rfind('/').map_or(path.len(), |i| i + 1)];
+    Some(format!("{scheme}://{}{u}", if dir.contains('/') { dir.to_string() } else { format!("{dir}/") }))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The videos browser `browser`'s requests brought, since last asked (its view's events).
+pub fn take_media(browser: i32) -> Vec<Value> {
+    let mut found = MEDIA_FOUND.lock().unwrap();
+    if found.is_empty() {
+        return vec![];
+    }
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *found).into_iter().partition(|(b, _)| *b == browser);
+    *found = rest;
+    if mine.is_empty() {
+        return vec![];
+    }
+    vec![json!({ "media": { "frame": "network", "url": "", "main": false, "items": mine.into_iter().map(|(_, v)| v).collect::<Vec<_>>() } })]
+}
+
+/// A browser's page loading again (or gone): what's been found of it, forgotten.
+pub fn media_gone(browser: i32) {
+    if let Some(seen) = MEDIA_SEEN.lock().unwrap().as_mut() {
+        seen.remove(&browser);
+    }
+}
+
+wrap_response_filter! {
+    // A playlist's text kept as it passes (256 KB at most), passed on as it is.
+    struct Keep {
+        text: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl ResponseFilter {
+        fn init_filter(&self) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn filter(&self, data_in: Option<&mut Vec<u8>>, data_in_read: Option<&mut usize>, data_out: Option<&mut Vec<u8>>, data_out_written: Option<&mut usize>) -> ResponseFilterStatus {
+            let Some(input) = data_in else {
+                if let Some(w) = data_out_written {
+                    *w = 0;
+                }
+                return ResponseFilterStatus::DONE;
+            };
+            let Some(out) = data_out else { return ResponseFilterStatus::ERROR };
+            let n = input.len().min(out.len());
+            out[..n].copy_from_slice(&input[..n]);
+            if let Some(r) = data_in_read {
+                *r = n;
+            }
+            if let Some(w) = data_out_written {
+                *w = n;
+            }
+            let mut text = self.text.lock().unwrap();
+            if text.len() < 256 * 1024 {
+                text.extend_from_slice(&input[..n]);
+            }
+            ResponseFilterStatus::NEED_MORE_DATA
+        }
+    }
+}
+
 wrap_resource_request_handler! {
     pub struct Blocker;
 
@@ -770,12 +915,45 @@ wrap_resource_request_handler! {
             ReturnValue::CONTINUE
         }
 
+        // A playlist's (HLS, DASH): its text kept as it comes, for when it's done (below).
+        fn resource_response_filter(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, response: Option<&mut Response>) -> Option<ResponseFilter> {
+            let (request, response) = (request?, response?);
+            if response.status() != 200 || playlist_like(&CefString::from(&request.url()).to_string(), &CefString::from(&response.mime_type()).to_string()).is_none() {
+                return None;
+            }
+            let text = Arc::new(Mutex::new(Vec::new()));
+            MEDIA_TEXT.lock().unwrap().get_or_insert_with(HashMap::new).insert(request.identifier(), text.clone());
+            Some(Keep::new(text))
+        }
+
+        // Done: a video found (a playlist read, a manifest, a whole file), told its view.
         // SALIR_REQUESTS=1: each request, as it's done, on stderr (its status, size, kind).
-        fn on_resource_load_complete(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, response: Option<&mut Response>, status: UrlrequestStatus, received: i64) {
+        fn on_resource_load_complete(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, response: Option<&mut Response>, status: UrlrequestStatus, received: i64) {
+            let Some(request) = request else { return };
+            let kept = MEDIA_TEXT.lock().unwrap().as_mut().and_then(|m| m.remove(&request.identifier()));
+
+            if let (Some(b), Some(r)) = (browser.as_ref(), response.as_ref())
+                && status == UrlrequestStatus::SUCCESS
+            {
+                let url = CefString::from(&request.url()).to_string();
+                let mime = CefString::from(&r.mime_type()).to_string();
+                let ranged = !CefString::from(&request.header_by_name(Some(&"Range".into()))).to_string().is_empty();
+                match playlist_like(&url, &mime) {
+                    Some("hls") if r.status() == 200 => {
+                        if let Some(text) = kept {
+                            hls_found(b.identifier(), &url, &String::from_utf8_lossy(&text.lock().unwrap()));
+                        }
+                    }
+                    Some("dash") if r.status() == 200 => media_found(b.identifier(), json!({ "url": url, "kind": "dash", "at": now_ms() })),
+                    _ if r.status() == 200 && !ranged && media_file(&url, &mime) && url.starts_with("http") => {
+                        media_found(b.identifier(), json!({ "url": url, "kind": "file", "type": mime, "size": received.max(0), "at": now_ms() }));
+                    }
+                    _ => {}
+                }
+            }
             if std::env::var_os("SALIR_REQUESTS").is_none() {
                 return;
             }
-            let Some(request) = request else { return };
             let code = response.map_or(0, |r| r.status());
             eprintln!("request {} {code} {:?} {received} B {:?}: {}", CefString::from(&request.method()), status, request.resource_type(), CefString::from(&request.url()));
         }
@@ -803,7 +981,16 @@ wrap_load_handler! {
         }
 
         // (A frame starting a page, the view's volume not 1: its media scaled, before its scripts.)
-        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
+            // (A page loading: its videos found again, as it fetches them.)
+            if let (Some(b), Some(f)) = (browser.as_ref(), frame.as_ref())
+                && f.is_main() == 1
+            {
+                media_gone(b.identifier());
+                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                    web.events.push(json!({ "media": { "reset": true } }));
+                }
+            }
             let volume = self.shared.state.borrow().web.as_ref().and_then(|w| w.volume).filter(|v| *v < 1.0);
             if let (Some(volume), Some(f)) = (volume, frame) {
                 f.execute_java_script(Some(&format!("{VOLUME_JS}({volume})").as_str().into()), None, 0);
@@ -1142,20 +1329,12 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         h.set_audio_muted(mute as i32);
         if let Some(web) = &mut shared.state.borrow_mut().web {
             web.muted = mute;
-            let volume = web.volume.unwrap_or(1.0);
-            for v in &mut web.videos {
-                v.tab_audio(volume, mute);
-            }
         }
     }
     if let Some(volume) = m.get("volume").and_then(Value::as_f64) {
         let volume = volume.clamp(0.0, 1.0);
         if let Some(web) = &mut shared.state.borrow_mut().web {
             web.volume = Some(volume);
-            let muted = web.muted;
-            for v in &mut web.videos {
-                v.tab_audio(volume, muted);
-            }
         }
         let code = format!("{VOLUME_JS}({volume})");
         let mut ids = CefStringList::new();
@@ -1215,7 +1394,7 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
         let mut ids = CefStringList::new();
         browser.frame_identifiers(Some(&mut ids));
         for id in ids {
-            if let (Some(f), Some(mut msg)) = (browser.frame_by_identifier(Some(&id.as_str().into())), process_message_create(Some(&crate::mpvvideo::STATS.into()))) {
+            if let (Some(f), Some(mut msg)) = (browser.frame_by_identifier(Some(&id.as_str().into())), process_message_create(Some(&crate::media::STATS.into()))) {
                 f.send_process_message(ProcessId::RENDERER, Some(&mut msg));
             }
         }

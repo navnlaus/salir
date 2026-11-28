@@ -180,7 +180,7 @@ wrap_browser_process_handler! {
 thread_local! {
     // Web views' pages in this process: by browser, their cosmetic file, whether mpv plays their
     // video, and the file of sites left as they are.
-    static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, bool, Option<String>)>> = RefCell::new(Default::default());
+    static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, Option<String>)>> = RefCell::new(Default::default());
     // By browser: the app's userscripts' file (userscripts.rs).
     static USERSCRIPTS: RefCell<HashMap<i32, String>> = RefCell::new(Default::default());
     // By browser: its volume as last told (web.rs: VOLUME), for its pages as they start.
@@ -195,13 +195,12 @@ wrap_render_process_handler! {
             let (Some(browser), Some(extra)) = (browser, extra_info) else { return };
             if extra.bool(Some(&crate::web::WEB_MARK.into())) == 1 {
                 let cosmetic = CefString::from(&extra.string(Some(&crate::cosmetic::SWITCH.into()))).to_string();
-                let mpv = extra.bool(Some(&crate::mpvvideo::SWITCH.into())) == 1;
                 let unblocked = CefString::from(&extra.string(Some(&crate::web::UNBLOCKED_SWITCH.into()))).to_string();
                 let scripts = CefString::from(&extra.string(Some(&crate::userscripts::SWITCH.into()))).to_string();
                 if !scripts.is_empty() {
                     USERSCRIPTS.with(|u| u.borrow_mut().insert(browser.identifier(), scripts));
                 }
-                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), mpv, (!unblocked.is_empty()).then_some(unblocked))));
+                WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), (!unblocked.is_empty()).then_some(unblocked))));
                 crate::notify::page_created(browser.identifier(), CefString::from(&extra.string(Some(&crate::notify::SWITCH.into()))).to_string());
             }
         }
@@ -233,13 +232,7 @@ wrap_render_process_handler! {
                 }
                 return 1;
             }
-            if name == crate::mpvvideo::STATE {
-                if let Some(a) = message.argument_list() {
-                    crate::mpvvideo::received(a.int(0), &CefString::from(&a.string(1)).to_string(), &CefString::from(&a.string(2)).to_string());
-                }
-                return 1;
-            }
-            if name == crate::mpvvideo::STATS {
+            if name == crate::media::STATS {
                 if let Some(context) = frame.v8_context() {
                     let (mut retval, mut exception) = (None, None);
                     context.eval(Some(&"dispatchEvent(new CustomEvent('salir-video-stats'))".into()), Some(&"salir://stats.js".into()), 1, Some(&mut retval), Some(&mut exception));
@@ -284,7 +277,7 @@ wrap_render_process_handler! {
             }
             if browser.is_none() || web.is_some() {
                 // A web page's: no window.salir; its scriptlets and hidden elements, before its own scripts.
-                let (path, mpv, unblocked) = web.unwrap_or_default();
+                let (path, unblocked) = web.unwrap_or_default();
                 let is_main = frame.as_ref().is_some_and(|f| f.is_main() == 1);
                 let url = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let Some(context) = context else { return };
@@ -308,7 +301,7 @@ wrap_render_process_handler! {
                         return;
                     }
                 }
-                // (SALIR_INJECT_TEST=none|nompv|noprivacy|novolume: tests, what's put in pages left out.)
+                // (SALIR_INJECT_TEST=none|nomedia|noprivacy|novolume: tests, what's put in pages left out.)
                 let test = std::env::var("SALIR_INJECT_TEST").unwrap_or_default();
                 if test == "none" {
                     return;
@@ -329,9 +322,9 @@ wrap_render_process_handler! {
                 if test != "nonotify" {
                     crate::notify::install(context);
                 }
-                // Video Chromium can't play: mpv's, in the page's <video> (mpvvideo.rs).
-                if mpv && test != "nompv" {
-                    crate::mpvvideo::install(context);
+                // The videos it plays, found: the app offers to save them (media.rs).
+                if test != "nomedia" {
+                    crate::media::install(context);
                 }
                 // Its tab's volume: its media's, its Web Audio's (volume.js).
                 if test != "novolume" {
@@ -426,8 +419,6 @@ const IMPORTED_KEPT: usize = 8;
 // one no frame's followed this long, the last one's (app.rs: read_pages).
 const SCROLL_WITH_PAINT: std::time::Duration = std::time::Duration::from_millis(3);
 pub const SCROLL_SETTLED: std::time::Duration = std::time::Duration::from_millis(30);
-/// A page scrolled this lately is scrolling (videolayer.rs: its videos found in its frames).
-pub const SCROLLING: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// What a window and its page share (all on the main thread: CEF's callbacks come
 /// from work(), called there).
@@ -613,22 +604,6 @@ wrap_render_handler! {
             if type_ != PaintElementType::POPUP {
                 state.shown_scroll = state.scroll;
                 state.painted_at = Some(std::time::Instant::now());
-                // Its videos' key colour found in it, while it's scrolling (videolayer.rs).
-                #[cfg(target_os = "linux")]
-                if state.scrolled_at.is_some_and(|t| t.elapsed() < SCROLLING) {
-                    let scale = state.scale;
-                    let scroll = ((state.shown_scroll.0 as f32) * scale, (state.shown_scroll.1 as f32) * scale);
-                    if let Some(web) = &mut state.web {
-                        for v in &mut web.videos {
-                            let xs = v.columns(scroll, target.width());
-                            if !xs.is_empty() {
-                                let cols = gpu.read_columns(&target, &xs);
-                                let cols: Vec<(u32, &[[u8; 4]])> = xs.iter().copied().zip(cols.iter().map(|c| c.as_slice())).collect();
-                                v.found(&cols, scroll);
-                            }
-                        }
-                    }
-                }
             }
             state.last[(type_ == PaintElementType::POPUP) as usize] = Some(key);
             state.settle_at = Some(std::time::Instant::now() + SETTLE);
@@ -813,6 +788,9 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(b) = &browser {
+                crate::web::media_gone(b.identifier());
+            }
             let mut s = self.shared.state.borrow_mut();
             if let (Some(b), Some(ours)) = (&browser, &s.browser)
                 && b.identifier() != ours.identifier()
@@ -899,16 +877,6 @@ wrap_request_handler! {
                 h.close_browser(1);
             }
             1
-        }
-
-        // A web view's page's process gone (crashed, killed): its videos (videolayer.rs) with it.
-        fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus, _error_code: ::std::os::raw::c_int, _error_string: Option<&CefString>) {
-            #[cfg(target_os = "linux")]
-            if let Some(shared) = &self.shared
-                && let Some(web) = &mut shared.state.borrow_mut().web
-            {
-                web.videos.clear();
-            }
         }
 
         fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _request: Option<&mut Request>, _is_navigation: ::std::os::raw::c_int, _is_download: ::std::os::raw::c_int, _request_initiator: Option<&CefString>, _disable_default_handling: Option<&mut ::std::os::raw::c_int>) -> Option<ResourceRequestHandler> {
@@ -1060,12 +1028,15 @@ wrap_client! {
 
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
-            #[cfg(target_os = "linux")]
-            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::videolayer::MESSAGE {
-                let frame_id = frame.as_ref().map(|f| CefString::from(&f.identifier()).to_string()).unwrap_or_default();
-                let Some(args) = message.argument_list() else { return 1 };
-                let s = |i: usize| CefString::from(&args.string(i)).to_string();
-                crate::videolayer::message(&self.shared, &frame_id, &s(0), args.int(1), &s(2), &s(3), &s(4), &s(5));
+            // A frame's videos found (media.js): to the app, with the frame and its address.
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::media::FOUND {
+                let text = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
+                let (id, url, main) = frame.as_ref().map(|f| (CefString::from(&f.identifier()).to_string(), CefString::from(&f.url()).to_string(), f.is_main() != 0)).unwrap_or_default();
+                if let Ok(items @ serde_json::Value::Array(_)) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(web) = &mut self.shared.state.borrow_mut().web
+                {
+                    web.events.push(serde_json::json!({ "media": { "frame": id, "url": url, "main": main, "items": items } }));
+                }
                 return 1;
             }
             // (Its page's process: told the app as it changes, a renderer of another site's.)
@@ -1116,7 +1087,7 @@ wrap_client! {
                 }
                 return 1;
             }
-            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::mpvvideo::NOTE {
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::media::NOTE {
                 let url = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
                 if let Some(web) = &mut self.shared.state.borrow_mut().web {
                     web.video_note = Some((url, std::time::Instant::now()));
