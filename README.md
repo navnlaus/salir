@@ -26,7 +26,8 @@ CEF all are) for Windows and macOS to follow.
 ## Build, install
 
 ```sh
-make              # CEF (downloaded once, checked, stripped), then salir: dist/
+make              # CEF (the system's, /usr/lib/cef, if installed: Arch's has H.264; else downloaded once, checked, stripped), then salir: dist/
+make CEF=download # CEF's own build (no H.264, AAC), though the system has one
 make DEBUG=1      # the same with debug symbols, CEF's (1.4 GB) and salir's
 make run          # the demo (examples/demo), with the examples built
 make run-webgpu   # examples/webgpu in a direct window

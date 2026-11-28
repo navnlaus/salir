@@ -21,7 +21,17 @@ CEF_URL      := https://cef-builds.spotifycdn.com/$(subst +,%2B,$(CEF_ARCHIVE))
 
 DEBUG  ?= 0
 PREFIX ?= $(HOME)/.local
-ifeq ($(DEBUG),1)
+# CEF=system (the default, when it's installed; CEF=download: the one above): the distribution's CEF instead (Arch's `cef`, /usr/lib/cef, CEF_SYSTEM_DIR): its
+# Chromium built with H.264 and AAC (proprietary codecs; Spotify's builds aren't), so pages play
+# those themselves. 156.0.27 or later, as above. Copied as it is when installed (install.sh): a
+# pacman upgrade of it doesn't touch a running salir.
+CEF_SYSTEM_DIR ?= /usr/lib/cef
+# (The system's, when there's one.)
+CEF ?= $(if $(wildcard $(CEF_SYSTEM_DIR)/libcef.so),system,download)
+ifeq ($(CEF),system)
+  CEF_DIR := $(CEF_SYSTEM_DIR)
+  PROFILE := release
+else ifeq ($(DEBUG),1)
   CEF_DIR := cef/$(firstword $(subst +, ,$(CEF_VERSION)))-debug
   PROFILE := debuginfo
 else
@@ -36,6 +46,10 @@ all: build
 
 # CEF: downloaded once (cef/downloads), its runtime files only (Release/, Resources/);
 # stripped of debug symbols unless DEBUG=1.
+ifeq ($(CEF),system)
+cef:
+	@test -f $(CEF_DIR)/libcef.so || { echo "No CEF in $(CEF_DIR): pacman -S cef" >&2; exit 1; }
+else
 cef: $(CEF_DIR)/libcef.so
 cef/downloads/$(CEF_ARCHIVE):
 	mkdir -p cef/downloads
@@ -49,6 +63,7 @@ ifneq ($(DEBUG),1)
 	strip --strip-unneeded $(CEF_DIR).part/*.so*
 endif
 	mv $(CEF_DIR).part $(CEF_DIR)
+endif
 
 # salir, and dist/: it with CEF's files beside it (linked: they're found beside the program).
 build: cef
