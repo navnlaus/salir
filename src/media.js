@@ -174,4 +174,74 @@
     draw();
     overlays.set(v, { host, timer: setInterval(draw, 500) });
   });
+
+  // ---------------------------------------------------------------- audible
+
+  // Whether this frame makes a sound, as Chromium's tabs say (the app's tab shows a speaker): a
+  // <video> or <audio> playing, not muted, its volume up, sound decoded in it (one with no sound
+  // track isn't); any, in the page or not (new Audio()), seen as it plays; or Web Audio, a source
+  // of its started and not ended, its context running. Told as it changes (media.audible: "1" or
+  // ""), silence only once it's lasted a second and a half (a track's gap, the next one coming).
+  const elements = new Set(); // WeakRefs of those seen playing
+  const sources = new Set(); // Web Audio's started, not ended
+  let audible = false, quietSince = 0, ticking = 0;
+  const sounds = (el) => !el.paused && !el.ended && !el.muted && el.volume > 0 && (el.webkitAudioDecodedByteCount ?? 1) > 0;
+  const check = () => {
+    let now = false, playing = false;
+    for (const r of elements) {
+      const el = r.deref();
+      if (!el) elements.delete(r);
+      else if (sounds(el)) now = true;
+      else if (!el.paused && !el.ended) playing = true; // (its sound not decoded yet, or muted)
+    }
+    for (const n of sources) {
+      if (n.context.state === "closed") sources.delete(n);
+      else if (n.context.state === "running") now = true;
+    }
+    if (now) quietSince = 0;
+    else quietSince ||= performance.now();
+    const tell = now || (audible && performance.now() - quietSince < 1500) ? audible || now : false;
+    if (tell !== audible) {
+      audible = tell;
+      try {
+        media.audible(audible ? "1" : "");
+      } catch { /* gone */ }
+    }
+    // (Looked at again while anything might sound: its decoding starts a moment after playing.)
+    clearTimeout(ticking);
+    if (now || playing || sources.size || audible) ticking = setTimeout(check, 500);
+  };
+  const seen = new WeakSet();
+  const watch = (el) => {
+    if (!(el instanceof HTMLMediaElement)) return;
+    if (!seen.has(el)) {
+      seen.add(el);
+      elements.add(new WeakRef(el));
+      for (const t of ["playing", "pause", "ended", "volumechange", "emptied"]) el.addEventListener(t, check, { passive: true });
+    }
+    check();
+  };
+  const MP = HTMLMediaElement.prototype, play = MP.play;
+  MP.play = nat(function play_() {
+    watch(this);
+    return play.apply(this, arguments);
+  }, "play");
+  addEventListener("playing", (e) => watch(e.target), { capture: true, passive: true }); // (autoplay)
+  const SP = globalThis.AudioScheduledSourceNode?.prototype, start = SP?.start;
+  if (start) {
+    SP.start = nat(function start_() {
+      sources.add(this);
+      this.addEventListener("ended", () => (sources.delete(this), check()), { once: true });
+      queueMicrotask(check);
+      return start.apply(this, arguments);
+    }, "start");
+  }
+  addEventListener("pagehide", () => {
+    if (audible) {
+      audible = false;
+      try {
+        media.audible("");
+      } catch { /* gone */ }
+    }
+  });
 })();

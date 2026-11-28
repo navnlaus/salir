@@ -1050,6 +1050,15 @@ wrap_client! {
 
         fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
+            // A frame making a sound, or not (media.js): to the app.
+            if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::media::AUDIBLE {
+                let on = message.argument_list().is_some_and(|a| !CefString::from(&a.string(0)).to_string().is_empty());
+                let id = frame.as_ref().map(|f| CefString::from(&f.identifier()).to_string()).unwrap_or_default();
+                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                    web.events.push(serde_json::json!({ "audible": { "frame": id, "on": on } }));
+                }
+                return 1;
+            }
             // A frame's videos found (media.js): to the app, with the frame and its address.
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::media::FOUND {
                 let text = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
