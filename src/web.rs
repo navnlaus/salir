@@ -74,7 +74,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// A view's own (in its PageState), beside what every page has.
@@ -281,6 +281,69 @@ thread_local! {
 }
 
 static ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+// ---------------------------------------------------------------- light or dark
+
+// The desktop's light or dark (GNOME's color-scheme, as Omarchy's themes set it; $SALIR_COLOR_SCHEME:
+// "dark", "light"), given to every profile (pages' prefers-color-scheme, Chrome's own UI), and
+// again as it changes. (A Chromium built without GTK (Arch's CEF) doesn't follow it itself.)
+// 0: not known (Chromium's own guess left), 1: light, 2: dark.
+static SCHEME: AtomicU8 = AtomicU8::new(0);
+static SCHEME_CHANGED: AtomicBool = AtomicBool::new(false);
+
+fn scheme_of(text: &str) -> u8 {
+    if text.contains("dark") { 2 } else if text.contains("light") || text.contains("default") { 1 } else { 0 }
+}
+
+/// The desktop's scheme read (now, for the first pages), then followed (gsettings monitor).
+pub fn watch_color_scheme() {
+    if let Ok(s) = std::env::var("SALIR_COLOR_SCHEME") {
+        SCHEME.store(scheme_of(&s), Ordering::Relaxed);
+        return;
+    }
+    let read = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "color-scheme"]).output();
+    if let Ok(out) = read.as_ref() && out.status.success() {
+        SCHEME.store(scheme_of(&String::from_utf8_lossy(&out.stdout)), Ordering::Relaxed);
+    }
+    trace!("color scheme {}", SCHEME.load(Ordering::Relaxed));
+    std::thread::spawn(|| {
+        use std::io::BufRead;
+        let Ok(mut child) = std::process::Command::new("gsettings")
+            .args(["monitor", "org.gnome.desktop.interface", "color-scheme"])
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else { return };
+        let Some(out) = child.stdout.take() else { return };
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let s = scheme_of(&line);
+            if s != 0 && SCHEME.swap(s, Ordering::Relaxed) != s {
+                SCHEME_CHANGED.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// `ctx` given the desktop's scheme (if known, and it hasn't it).
+pub fn color_scheme(ctx: &RequestContext) {
+    let variant = match SCHEME.load(Ordering::Relaxed) {
+        1 => ColorVariant::LIGHT,
+        2 => ColorVariant::DARK,
+        _ => return,
+    };
+    if ctx.chrome_color_scheme_mode() != variant {
+        ctx.set_chrome_color_scheme(variant, 0);
+    }
+}
+
+/// (UI thread, each turn of the loop:) the desktop's scheme changed: every profile given it.
+pub fn color_scheme_changed() {
+    if !SCHEME_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    trace!("color scheme now {}", SCHEME.load(Ordering::Relaxed));
+    if let Some(ctx) = request_context_get_global_context() {
+        color_scheme(&ctx);
+    }
+    CONTEXTS.with(|c| c.borrow().values().for_each(color_scheme));
+}
 
 /// The app's data's folder (CEF's root cache path): where profiles are kept.
 pub fn set_root(path: &Path) {

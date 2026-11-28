@@ -77,6 +77,7 @@ pub fn start(cache: &std::path::Path) -> bool {
         ..Default::default()
     };
     crate::web::set_root(cache);
+    crate::web::watch_color_scheme();
     initialize(Some(args.as_main_args()), Some(&settings), Some(&mut SalirApp::new()), std::ptr::null_mut()) == 1
 }
 
@@ -792,6 +793,9 @@ wrap_life_span_handler! {
                     return;
                 }
                 self.shared.state.borrow_mut().browser = Some(browser.clone());
+                if let Some(ctx) = browser.host().and_then(|h| h.request_context()) {
+                    crate::web::color_scheme(&ctx); // (light or dark, the desktop's)
+                }
                 if self.shared.state.borrow().web.is_some() {
                     crate::web::created(&self.shared, browser);
                 }

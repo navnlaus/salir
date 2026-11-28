@@ -488,6 +488,7 @@ impl App {
                         window.set_cursor(c);
                     }
                 }
+                crate::web::color_scheme_changed(); // (the desktop's light or dark changed: every profile given it)
                 // (Its page's logins asked for: web.rs's ask_auth, by its browser.)
                 let browser_id = st.browser.as_ref().map(|b| cef::ImplBrowser::identifier(b));
                 if let Some(web) = &mut st.web {
