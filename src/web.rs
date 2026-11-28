@@ -332,6 +332,10 @@ pub fn color_scheme(ctx: &RequestContext) {
     let was = ctx.chrome_color_scheme_mode();
     if was != variant {
         eprintln!("salir: light or dark: a profile's {:?} made {:?}", was.as_ref(), variant.as_ref());
+    } else {
+        // (It says it has it (the portal's, in a desktop session) and its pages are light all the
+        // same; set to it, nothing's done: the other first, so it's set, its pages told.)
+        ctx.set_chrome_color_scheme(if variant == ColorVariant::DARK { ColorVariant::LIGHT } else { ColorVariant::DARK }, 0);
     }
     ctx.set_chrome_color_scheme(variant, 0);
 }
