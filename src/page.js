@@ -2,7 +2,7 @@
 //
 // Functions salir replaces say they're native, as the page's own would (a site's script checking
 // what's been changed — protection, anti-ad-block — sees nothing changed): Function.prototype
-// [Symbol.for("salir.native")](fn, name), for the scripts after this one (video.js).
+// [Symbol.for("salir.native")](fn, name), for the scripts after this one (media.js).
 //
 // Popunders: an ad opened in a new tab or window at the page's first clicks, by a script listening
 // for any click on the whole page (window, document, body). A tab or window opened while such a
@@ -149,4 +149,63 @@
     if (inWide && opens(this) && e?.type === "click") return blocked(this.href), false;
     return dispatch.call(this, e);
   });
+
+  // ---------------------------------------------------------------- the page's own copies
+
+  // A page's own copy (its Copy button, its own right-click menu's: navigator.clipboard's
+  // writeText and write, or a copy event it fills itself): Chromium's clipboard here isn't the
+  // desktop's, so the text's told salir (__salirCopied: the app puts it there), as well.
+  const tellCopied = globalThis.__salirCopied;
+  delete globalThis.__salirCopied;
+  if (tellCopied) {
+    const told = (t) => {
+      try {
+        if (typeof t === "string" && t) tellCopied(t);
+      } catch { /* gone */ }
+    };
+    // (navigator.clipboard's Clipboard isn't there yet as this runs: Chromium adds it after. Wrapped
+    // as soon as it is: as the page loads, and at the latest as it's clicked or typed in, before
+    // its own listeners hear of it.)
+    let wrapped = false;
+    const wrap = () => {
+      const C = globalThis.Clipboard?.prototype;
+      if (wrapped || !C?.writeText) return;
+      wrapped = true;
+      const writeText = C.writeText;
+      C.writeText = native(function writeText_(t) {
+        told(String(t));
+        return writeText.call(this, t);
+      }, "writeText");
+      if (C.write) {
+        const write = C.write;
+        C.write = native(function write_(items) {
+          try {
+            const item = [...(items ?? [])].find((it) => it.types?.includes("text/plain"));
+            item?.getType("text/plain").then((b) => b.text()).then(told, () => {});
+          } catch { /* not items */ }
+          return write.call(this, items);
+        }, "write");
+      }
+    };
+    wrap();
+    for (const type of ["DOMContentLoaded", "pointerdown", "keydown", "click", "load"]) addEventListener(type, wrap, { capture: true, passive: true });
+    queueMicrotask(wrap);
+    setTimeout(wrap);
+    // (A copy event the page fills: what it sets, while it's dispatched.)
+    let copying = false, set = null;
+    const D = DataTransfer.prototype, setData = D.setData;
+    D.setData = native(function setData_(type, data) {
+      if (copying && /^text(\/plain)?$/i.test(String(type))) set = String(data);
+      return setData.call(this, type, data);
+    }, "setData");
+    addEventListener("copy", () => {
+      copying = true;
+      set = null;
+      setTimeout(() => {
+        copying = false;
+        told(set);
+        set = null;
+      });
+    }, true);
+  }
 })();

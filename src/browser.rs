@@ -315,6 +315,9 @@ wrap_render_process_handler! {
                     if let Some(mut login) = v8_value_create_function(Some(&"__salirLogin".into()), Some(&mut LoginFn::new())) {
                         global.set_value_bykey(Some(&"__salirLogin".into()), Some(&mut login), V8Propertyattribute::default());
                     }
+                    if let Some(mut copied) = v8_value_create_function(Some(&"__salirCopied".into()), Some(&mut CopiedFn::new())) {
+                        global.set_value_bykey(Some(&"__salirCopied".into()), Some(&mut copied), V8Propertyattribute::default());
+                    }
                     let (mut retval, mut exception) = (None, None);
                     context.eval(Some(&crate::web::PAGE_JS.into()), Some(&"salir://page.js".into()), 1, Some(&mut retval), Some(&mut exception));
                 }
@@ -367,6 +370,25 @@ wrap_v8_handler! {
             if let Some(mut message) = process_message_create(Some(&crate::web::POPUP_BLOCKED.into())) {
                 if let Some(args) = message.argument_list() {
                     args.set_string(0, Some(&url.as_str().into()));
+                }
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
+            1
+        }
+    }
+}
+
+wrap_v8_handler! {
+    // page.js's: the page's own copy's text, to the browser process ({copied}, as the app's copy's).
+    struct CopiedFn;
+
+    impl V8Handler {
+        fn execute(&self, _name: Option<&CefString>, _object: Option<&mut V8Value>, arguments: Option<&[Option<V8Value>]>, _retval: Option<&mut Option<V8Value>>, _exception: Option<&mut CefString>) -> ::std::os::raw::c_int {
+            let text = arguments.and_then(|a| a.first()).and_then(|a| a.as_ref()).map(|v| CefString::from(&v.string_value()).to_string()).unwrap_or_default();
+            let Some(frame) = v8_context_get_current_context().and_then(|c| c.frame()) else { return 1 };
+            if let Some(mut message) = process_message_create(Some(&crate::web::COPIED.into())) {
+                if let Some(args) = message.argument_list() {
+                    args.set_string(0, Some(&text.as_str().into()));
                 }
                 frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
             }
