@@ -605,6 +605,10 @@ impl App {
             }
             "embed.message" => {
                 let message = m.get("message").cloned().unwrap_or(Value::Null);
+                if message.get("release").and_then(Value::as_bool) == Some(true) {
+                    self.release_web(key, id);
+                    return;
+                }
                 self.with_gl_current();
                 let Some(w) = self.windows.get_mut(&key) else { return };
                 if let Some(e) = w.embeds.iter_mut().find(|e| e.id == id) {
@@ -699,8 +703,21 @@ impl App {
             let (page, shared) = match adopt {
                 Some(n) => {
                     let shared = crate::web::adopt(n).ok_or_else(|| format!("no page {n} to adopt"))?;
-                    shared.state.borrow_mut().scale = scale;
-                    (Page::adopted(&shared), shared)
+                    let rate = w.shared.state.borrow().frame_rate; // (this window's screen's)
+                    let rescaled = {
+                        let mut st = shared.state.borrow_mut();
+                        let was = st.scale;
+                        st.scale = scale;
+                        st.resized(); // (its frames drawn again, for here)
+                        was != scale
+                    };
+                    let page = Page::adopted(&shared);
+                    // (A page that was another window's, live (released): this one's screen's.)
+                    page.set_frame_rate(rate);
+                    if rescaled {
+                        page.screen_changed();
+                    }
+                    (page, shared)
                 }
                 None => {
                     let frame_rate = w.shared.state.borrow().frame_rate; // (its window's screen's)
@@ -767,6 +784,33 @@ impl App {
         #[cfg(target_os = "linux")]
         if let Some(Ok(gl)) = &self.gl {
             gl.make_current();
+        }
+    }
+
+    // A web view's page let go of (its tab dragged to another window): out of this window, not
+    // closed: waiting, as a page a view opened does, for a view to adopt it (web.rs), its number
+    // told the app's page ({"released": n}). (Not a web view's, or none: {"released": null}.)
+    fn release_web(&mut self, key: u64, id: u64) {
+        let Some(w) = self.windows.get_mut(&key) else { return };
+        let mut parked = None;
+        if let Some(i) = w.embeds.iter().position(|e| e.id == id && matches!(e.imp, Imp::Web { .. })) {
+            if w.keys_to == Some(id) {
+                web_keyboard(w, None);
+            }
+            if w.hover == Some(id) {
+                w.hover = None;
+            }
+            if w.capture.is_some_and(|(c, _)| c == id) {
+                w.release(false);
+            }
+            if let Imp::Web { shared, .. } = w.embeds.remove(i).imp {
+                parked = Some(crate::web::park(&shared));
+            }
+            w.redraw();
+        }
+        trace!("window {key}: web view {id} let go of{}", parked.map(|n| format!(" (page {n})")).unwrap_or_default());
+        if let Some(page) = &w.page {
+            page.deliver(&json!({ "$": "embed.message", "id": id, "message": { "released": parked } }));
         }
     }
 

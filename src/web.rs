@@ -53,6 +53,8 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! {"release": true} (its page let go of, not closed: the view gone from its window, the page
+//! waiting for a view (another window's) to adopt it, by the number told: {"released": id})
 //! {"volume": 0..1} (its sound: its pages' media; with "mute", every view's own)
 //! {"unblocked": path} (the file of sites left as they are, changed: read again)
 //! {"cdp": {method, params}} (a DevTools call to its page, Network.setCookies say: its answer not told)
@@ -393,6 +395,18 @@ pub fn context(name: &str) -> Option<RequestContext> {
 /// A page a view opened, for a view to adopt (`id` its "popup" message's).
 pub fn adopt(id: u64) -> Option<Shared> {
     PENDING.with(|p| p.borrow_mut().remove(&id)).map(|(shared, _)| shared)
+}
+
+/// A view's page let go of by its view (its tab dragged to another window), not closed: waiting,
+/// as a page a view opened does, for a view to adopt it (its number: what's returned), closed if
+/// none does soon. Live as it was: its scroll, what's typed in it, its video playing, its history.
+pub fn park(shared: &Shared) -> u64 {
+    let id = NEXT_POPUP.with(|n| {
+        *n.borrow_mut() += 1;
+        *n.borrow()
+    });
+    PENDING.with(|p| p.borrow_mut().insert(id, (shared.clone(), Instant::now())));
+    id
 }
 
 /// A page a view opened, not wanted (`id` its "popup" message's: the app's done something else
