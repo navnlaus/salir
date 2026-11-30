@@ -35,7 +35,8 @@
 //! {"loading": bool, "back": bool, "forward": bool} {"progress": 0..1} {"status": text}
 //! (a link's address, hovered) {"error": {code, text, url}} {"fullscreen": bool}
 //! {"found": {count, active, final}} {"menu": {x, y, link, src, media, selection,
-//! editable, page, frame}} (its context menu: the app's to show) {"dialog": {id, type,
+//! editable, page, frame, misspelled, suggestions}} (its context menu: the app's to show; a
+//! misspelled word right-clicked: it, and the dictionary's suggestions) {"dialog": {id, type,
 //! message, value, origin}} (alert/confirm/prompt: answered with "dialog")
 //! {"files": {id, mode, accept}} (a page's file dialog: answered with "files")
 //! {"download": {id, url, name, path, received, total, speed, state}} {"popup": {id, url,
@@ -53,6 +54,7 @@
 //! {"download": url} {"downloadControl": {id, action: "cancel" | "pause" | "resume"}}
 //! {"pdf": path} {"mute": bool} {"keys": [...]} {"devtools": true|false} {"windowFullscreen": bool}
 //! {"discardPopup": id} (a popup it opened, not adopted: closed)
+//! {"replaceMisspelling": word} (the misspelled word right-clicked, replaced) {"addToDictionary": word}
 //! {"release": true} (its page let go of, not closed: the view gone from its window, the page
 //! waiting for a view (another window's) to adopt it, by the number told: {"released": id})
 //! {"volume": 0..1} (its sound: its pages' media; with "mute", every view's own)
@@ -1181,8 +1183,12 @@ pub fn context_menu(shared: &Shared, params: &ContextMenuParams) {
         ContextMenuMediaType::CANVAS => "canvas",
         _ => "",
     };
+    // (A misspelled word right-clicked: the dictionary's suggestions for it.)
+    let mut list = CefStringList::new();
+    params.dictionary_suggestions(Some(&mut list));
+    let suggestions: Vec<String> = list.into_iter().collect();
     let video = shared.state.borrow_mut().web.as_mut().and_then(|w| w.video_note.take()).filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|(u, _)| u);
-    push(shared, json!({ "menu": { "x": params.xcoord(), "y": params.ycoord(), "link": s(params.link_url()), "src": s(params.source_url()), "media": media, "selection": s(params.selection_text()), "editable": params.is_editable() == 1, "page": s(params.page_url()), "frame": s(params.frame_url()), "title": s(params.title_text()), "video": video } }));
+    push(shared, json!({ "menu": { "x": params.xcoord(), "y": params.ycoord(), "link": s(params.link_url()), "src": s(params.source_url()), "media": media, "selection": s(params.selection_text()), "editable": params.is_editable() == 1, "page": s(params.page_url()), "frame": s(params.frame_url()), "title": s(params.title_text()), "video": video, "misspelled": s(params.misspelled_word()), "suggestions": suggestions } }));
 }
 
 /// A view's page's file dialog: the app's to answer ("files").
@@ -1216,6 +1222,13 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
     }
     if let Some(path) = str_of("unblocked") {
         set_unblocked(path);
+    }
+    // The word right-clicked, misspelled: replaced by the one picked, or the dictionary's from now on.
+    if let (Some(word), Some(h)) = (str_of("replaceMisspelling"), &host) {
+        h.replace_misspelling(Some(&word.into()));
+    }
+    if let (Some(word), Some(h)) = (str_of("addToDictionary"), &host) {
+        h.add_word_to_dictionary(Some(&word.into()));
     }
     if let Some(path) = str_of("userscripts") {
         crate::userscripts::set(path);
