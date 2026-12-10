@@ -22,9 +22,9 @@
 // or from script: salir.embed(element, kind, options) -> { send(message), on(fn), input(mode, lock), remove() }
 //   (options.input: true, or "direct"; options.lock: as the attributes).
 (() => {
-  if (globalThis.salir) return;
   const native = globalThis.__salirSend;
-  delete globalThis.__salirSend;
+  delete globalThis.__salirSend; // (first: never left for the page, whatever it's named "salir")
+  if (globalThis.salir) return;
   const post = (m) => native(JSON.stringify(m));
   const top = globalThis === globalThis.top;
   const listeners = new Set();

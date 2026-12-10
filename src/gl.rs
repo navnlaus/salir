@@ -128,10 +128,13 @@ impl Gl {
                 return Err(format!("framebuffer incomplete ({status:#x})"));
             }
             // Shared: an EGLImage of the texture, exported as a dmabuf, imported into wgpu.
-            let image = self
-                .egl
-                .create_image(self.display, egl::Context::from_ptr(self.context.as_ptr()), EGL_GL_TEXTURE_2D, egl::ClientBuffer::from_ptr(texture as usize as *mut c_void), &[egl::ATTRIB_NONE])
-                .map_err(|e| format!("eglCreateImage: {e}"))?;
+            let image = match self.egl.create_image(self.display, egl::Context::from_ptr(self.context.as_ptr()), EGL_GL_TEXTURE_2D, egl::ClientBuffer::from_ptr(texture as usize as *mut c_void), &[egl::ATTRIB_NONE]) {
+                Ok(image) => image,
+                Err(e) => {
+                    self.drop_buffer(&mut buffer); // (its texture and framebuffer: not left, as on every other way out)
+                    return Err(format!("eglCreateImage: {e}"));
+                }
+            };
             buffer.image = Some(image);
             let (mut fourcc, mut planes, mut modifier) = (0i32, 0i32, 0u64);
             let (mut fds, mut strides, mut offsets) = ([-1i32; 4], [0i32; 4], [0i32; 4]);

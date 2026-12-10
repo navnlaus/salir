@@ -198,7 +198,8 @@
       if (copying && /^text(\/plain)?$/i.test(String(type))) set = String(data);
       return setData.call(this, type, data);
     }, "setData");
-    addEventListener("copy", () => {
+    addEventListener("copy", (e) => {
+      if (!e.isTrusted) return; // (the user's copy: not an event the page made up)
       copying = true;
       set = null;
       setTimeout(() => {

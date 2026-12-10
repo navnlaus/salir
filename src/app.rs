@@ -401,6 +401,7 @@ impl App {
 
     // What the pages did since last looked at: what they said, their titles and cursors, closed.
     fn read_pages(&mut self) {
+        crate::web::color_scheme_changed(); // (the desktop's light or dark changed: every profile given it; with no web view anywhere too)
         let keys: Vec<u64> = self.windows.keys().copied().collect();
         for key in keys {
             let Some(w) = self.windows.get_mut(&key) else { continue };
@@ -436,16 +437,8 @@ impl App {
             let window = w.window().cloned();
             let mut told = vec![];
             for e in &mut w.embeds {
-                let Imp::Web { shared, cursor, page, .. } = &mut e.imp else { continue };
-                let _ = page;
+                let Imp::Web { shared, cursor, .. } = &mut e.imp else { continue };
                 let mut st = shared.state.borrow_mut();
-                // (A scroll offset no frame's followed: the last frame's, its videos drawn by it.)
-                if st.scroll != st.shown_scroll && st.scrolled_at.is_some_and(|t| t.elapsed() > browser::SCROLL_SETTLED) {
-                    st.shown_scroll = st.scroll;
-                    if let Some(window) = &window {
-                        window.request_redraw();
-                    }
-                }
                 if std::mem::replace(&mut st.painted, false) {
                     if let Some(window) = &window {
                         window.request_redraw();
@@ -459,7 +452,6 @@ impl App {
                         window.set_cursor(c);
                     }
                 }
-                crate::web::color_scheme_changed(); // (the desktop's light or dark changed: every profile given it)
                 // (Its page's logins asked for: web.rs's ask_auth, by its browser.)
                 let browser_id = st.browser.as_ref().map(|b| cef::ImplBrowser::identifier(b));
                 if let Some(web) = &mut st.web {
@@ -537,6 +529,8 @@ impl App {
                 // A new page: the last one's embeds are gone with it.
                 if let Some(mut w) = self.windows.remove(&key) {
                     w.release(false);
+                    web_keyboard(&mut w, None); // (a web view of it had the keys: the page's again)
+                    (w.hover, w.grab) = (None, None);
                     self.drop_embeds(&mut w, |_| true);
                     self.windows.insert(key, w);
                 }
@@ -637,6 +631,17 @@ impl App {
                 if let Some(mut w) = self.windows.remove(&key) {
                     if w.capture.is_some_and(|(c, _)| c == id) {
                         w.release(false);
+                    }
+                    // (A web view that had the keys: the page's again, told so. It was left without:
+                    // a tab closed, the address bar focused in the page and no caret in it.)
+                    if w.keys_to == Some(id) {
+                        web_keyboard(&mut w, None);
+                    }
+                    if w.hover == Some(id) {
+                        w.hover = None;
+                    }
+                    if w.grab == Some(id) {
+                        w.grab = None;
                     }
                     self.drop_embeds(&mut w, |e| e.id == id);
                     w.redraw();

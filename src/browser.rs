@@ -186,8 +186,7 @@ wrap_browser_process_handler! {
 // In a page's process: window.salir, its native half a function that sends a process message.
 // Not in a web view's (web.rs): a web page's, not the app's (marked so as it's made: extra_info).
 thread_local! {
-    // Web views' pages in this process: by browser, their cosmetic file, whether mpv plays their
-    // video, and the file of sites left as they are.
+    // Web views' pages in this process: by browser, their cosmetic file and the file of sites left as they are.
     static WEB_PAGES: RefCell<HashMap<i32, (Option<String>, Option<String>)>> = RefCell::new(Default::default());
     // By browser: the app's userscripts' file (userscripts.rs).
     static USERSCRIPTS: RefCell<HashMap<i32, String>> = RefCell::new(Default::default());
@@ -445,15 +444,13 @@ wrap_v8_handler! {
 /// one being drawn, one waiting), and makes new ones now and then; those left behind let go.
 const IMPORTED_KEPT: usize = 8;
 
-// A scroll offset told this soon after a frame's painted is that frame's (on_scroll_offset_changed);
-// one no frame's followed this long, the last one's (app.rs: read_pages).
-const SCROLL_WITH_PAINT: std::time::Duration = std::time::Duration::from_millis(3);
-pub const SCROLL_SETTLED: std::time::Duration = std::time::Duration::from_millis(30);
 // Pages' frames paced by salir (Page::pace): active for this long after a frame or input; idle,
 // asked for every PACE_IDLE; a frame asked for and not come, asked for again after PACE_UNANSWERED.
 const PACE_ACTIVE: std::time::Duration = std::time::Duration::from_secs(1);
 const PACE_IDLE: std::time::Duration = std::time::Duration::from_millis(100);
 const PACE_UNANSWERED: std::time::Duration = std::time::Duration::from_millis(100);
+// A frame for what input changed: asked for this long after it (the page has it by then).
+const PACE_INPUT: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Off-screen pages' frames asked for by salir (external begin frames: Page::pace), not started
 /// by Chromium's timer; SALIR_BEGIN_FRAMES=chromium: Chromium's (at the screen's rate, as before).
@@ -487,8 +484,9 @@ pub struct PageState {
     /// Drawn again since last shown.
     pub painted: bool,
     pub closed: bool,
-    /// Why a frame couldn't be shared (once).
+    /// Why a frame couldn't be shared (once: `error_told`, not once a frame, a line each on stdout).
     pub error: Option<String>,
+    pub error_told: bool,
     /// CEF's buffers, as imported (it draws into a few, in turn): by the dmabuf's identity.
     pub(crate) imported: HashMap<u64, Layer>,
     /// Their keys, the one drawn from last at the end: the ones CEF no longer draws into let go
@@ -514,16 +512,19 @@ pub struct PageState {
     pub(crate) browser: Option<Browser>,
     /// Frames a second, off screen: its window's screen's refresh rate (60 if unknown).
     pub frame_rate: i32,
-    /// Its root's scroll offset (CEF's: on_scroll_offset_changed), and as its last frame painted shows it.
-    pub scroll: (f64, f64),
-    pub shown_scroll: (f64, f64),
-    pub painted_at: Option<std::time::Instant>,
-    pub scrolled_at: Option<std::time::Instant>,
     /// Its frames asked for by salir (external begin frames: pace()): when it was last asked, when
     /// a frame (any: its popup's too) last came, and when it was last given input.
     pub(crate) begun_at: Option<std::time::Instant>,
     pub(crate) frame_at: Option<std::time::Instant>,
     pub(crate) input_at: Option<std::time::Instant>,
+    /// How long its frames have been taking, from asked for to given (pace: a running average).
+    pub(crate) frame_cost: std::time::Duration,
+    /// The first input since a frame was last asked for (pace: the frame for it is due by it, not
+    /// by the latest: a pointer that keeps moving would put it off for as long as it moved).
+    pub(crate) input_since: Option<std::time::Instant>,
+    /// When it was last acted on (a button, a key, text: not the pointer moving over it): what a
+    /// page may do only of the user's doing (the clipboard) goes by it.
+    pub(crate) acted_at: Option<std::time::Instant>,
 }
 
 impl PageState {
@@ -570,18 +571,6 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
-        // Its root's scroll offset (videolayer.rs: a video moved with it), as the frame painted
-        // shows it (shown_scroll): told just before that frame's painted, or just after (within a
-        // millisecond either way, measured: CEF's order varies).
-        fn on_scroll_offset_changed(&self, _browser: Option<&mut Browser>, x: f64, y: f64) {
-            let mut state = self.shared.state.borrow_mut();
-            state.scroll = (x, y);
-            state.scrolled_at = Some(std::time::Instant::now());
-            if state.painted_at.is_some_and(|t| t.elapsed() < SCROLL_WITH_PAINT) {
-                state.shown_scroll = (x, y);
-            }
-        }
-
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 let (w, h) = self.shared.state.borrow().size;
@@ -631,7 +620,9 @@ wrap_render_handler! {
                         trace!("a buffer of CEF's imported, {width}×{height} ({} kept)", state.imported.len());
                     }
                     Err(e) => {
-                        state.error.get_or_insert(e);
+                        if !std::mem::replace(&mut state.error_told, true) {
+                            state.error = Some(e);
+                        }
                         return;
                     }
                 }
@@ -649,8 +640,6 @@ wrap_render_handler! {
             gpu.copy(&state.imported[&key], &target);
             state.painted = true;
             if type_ != PaintElementType::POPUP {
-                state.shown_scroll = state.scroll;
-                state.painted_at = Some(std::time::Instant::now());
             }
             state.last[(type_ == PaintElementType::POPUP) as usize] = Some(key);
             state.frame_at = Some(std::time::Instant::now());
@@ -675,8 +664,6 @@ wrap_render_handler! {
             );
             state.painted = true;
             if type_ != PaintElementType::POPUP {
-                state.shown_scroll = state.scroll;
-                state.painted_at = Some(std::time::Instant::now());
             }
             state.frame_at = Some(std::time::Instant::now());
             trace!("page painted, through memory: {w}×{h}");
@@ -830,6 +817,14 @@ wrap_life_span_handler! {
                     return;
                 }
                 self.shared.state.borrow_mut().browser = Some(browser.clone());
+                // Closed before it was made (a tab closed at once, the app's page loaded again: there
+                // was no browser to close yet): closed now, not left loading and playing unseen, no one's.
+                if self.shared.state.borrow().closed {
+                    if let Some(h) = browser.host() {
+                        h.close_browser(1);
+                    }
+                    return;
+                }
                 if let Some(ctx) = browser.host().and_then(|h| h.request_context()) {
                     crate::web::color_scheme(&ctx); // (light or dark, the desktop's)
                 }
@@ -855,9 +850,15 @@ wrap_life_span_handler! {
             }
             s.closed = true;
             s.browser = None;
-            if let Some(web) = &mut s.web {
+            // (Its DevTools observer let go: it holds this state, which held it: a tab that had ever
+            // had a call with an id, a password filled, its session kept, was never freed, its frame's
+            // texture with it.)
+            let observer = s.web.as_mut().and_then(|web| {
                 web.events.push(serde_json::json!({ "closed": true }));
-            }
+                web.cdp_observer.take()
+            });
+            drop(s);
+            drop(observer);
         }
     }
 }
@@ -1082,7 +1083,7 @@ wrap_client! {
             self.web.as_ref().map(|w| w.download.clone())
         }
 
-        fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
+        fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
             let Some(message) = message else { return 0 };
             // A frame making a sound, or not (media.js): to the app.
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::media::AUDIBLE {
@@ -1120,8 +1121,11 @@ wrap_client! {
                 let frame_id = frame.as_ref().map(|f| CefString::from(&f.identifier()).to_string()).unwrap_or_default();
                 let Some(args) = message.argument_list() else { return 1 };
                 let (op, data) = (CefString::from(&args.string(0)).to_string(), CefString::from(&args.string(1)).to_string());
+                // (Whose it is: its frame's own origin, not what the page says; a profile in memory, a private window's, shows none.)
+                let url = frame.as_ref().map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
+                let private = crate::web::in_memory(browser.as_deref());
                 if let Some(web) = &mut self.shared.state.borrow_mut().web
-                    && let Some(event) = crate::notify::from_page(&op, &data, &frame_id, &mut web.notified)
+                    && let Some(event) = crate::notify::from_page(&op, &data, &frame_id, origin(&url), private, &mut web.notified)
                 {
                     trace!("notification: {event}");
                     web.events.push(event);
@@ -1160,8 +1164,18 @@ wrap_client! {
                 return 1;
             }
             if self.web.is_some() && CefString::from(&message.name()).to_string() == crate::web::COPIED {
+                // What a page says it copied goes to the desktop's clipboard, the app's doing: taken only of
+                // a view just acted on (a key, a click: within the 5 s Chromium itself lets a page act
+                // on one) or just asked for its selection, and of a text's length. Not of any frame of any
+                // tab at any time (a tab behind, an ad's frame: "curl … | sh" put there, unseen).
                 let text = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()).unwrap_or_default();
-                if let Some(web) = &mut self.shared.state.borrow_mut().web {
+                let mut state = self.shared.state.borrow_mut();
+                let recent = |at: Option<std::time::Instant>, secs| at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(secs));
+                let used = recent(state.acted_at, 5) || state.web.as_ref().is_some_and(|w| recent(w.copy_asked, 5));
+                if let Some(web) = &mut state.web
+                    && used
+                    && text.len() <= 4 << 20
+                {
                     web.events.push(serde_json::json!({ "copied": text }));
                 }
                 return 1;
@@ -1169,11 +1183,19 @@ wrap_client! {
             if self.web.is_some() || CefString::from(&message.name()).to_string() != MESSAGE { // (a web page has no window.salir: not its)
                 return 0;
             }
+            // The page's own only: its top frame's, and those of frames of its origin (an app's pages in
+            // it). Another site's page framed there (a camera's web page on camview's wall) has
+            // window.salir too, as every frame of the page does: what it sends (to the app, to an embed:
+            // an mpv's commands) isn't the app's, and isn't taken.
+            let url = frame.as_ref().map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
+            let top = browser.as_ref().and_then(|b| b.main_frame()).map(|m| CefString::from(&m.url()).to_string()).unwrap_or_default();
+            if !(frame.as_ref().is_some_and(|f| f.is_main() == 1) || (url.contains("://") && origin(&url) == origin(&top))) {
+                return 1;
+            }
             let Some(text) = message.argument_list().map(|a| CefString::from(&a.string(0)).to_string()) else { return 1 };
             let Ok(value) = serde_json::from_str::<Value>(&text) else { return 1 };
             if value.get("$").and_then(Value::as_str) == Some("files") {
                 // salir.files(): its own page's (top frame, its origin), if the window allows it.
-                let url = frame.as_ref().map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
                 let allowed = self.files_origin.as_deref().is_some_and(|o| frame.as_ref().is_some_and(|f| f.is_main() == 1) && origin(&url) == o);
                 let token = value.get("token").and_then(Value::as_str).unwrap_or("").to_string();
                 let paths: Vec<String> = if allowed { value.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect()).unwrap_or_default() } else { vec![] };
@@ -1331,15 +1353,30 @@ impl Page {
         let interval = std::time::Duration::from_secs_f64(1.0 / rate as f64);
         let active = [st.frame_at, st.input_at].into_iter().flatten().any(|t| now.saturating_duration_since(t) < PACE_ACTIVE);
         let every = if active { interval } else { PACE_IDLE };
-        let due = match st.begun_at {
-            None => now,
-            Some(asked) if st.frame_at.is_some_and(|f| f >= asked) || !active => asked + every,
-            Some(asked) => asked + every.max(PACE_UNANSWERED),
+        let answer = st.begun_at.and_then(|asked| st.frame_at.filter(|f| *f >= asked).map(|f| f - asked));
+        // Input since the frame asked for that hasn't come: a page that had nothing to draw then
+        // has now (a key's echo, a row the pointer's reached), and isn't left till PACE_UNANSWERED
+        // is over (the first key after a pause shown up to 100 ms late). A page still drawing the
+        // one asked for is left to: told apart by how long its frames take (twice a frame's time,
+        // and half as long again as its own).
+        // Asked for a moment after the input (PACE_INPUT), not with it: the frame asked for in the
+        // same turn got to the page before the click did, had nothing to draw, and the click's
+        // was left to the next input or to PACE_UNANSWERED (measured: 40 ms, a press's length).
+        let patience = (interval * 2).max(st.frame_cost.mul_f32(1.5)).min(every.max(PACE_UNANSWERED));
+        let due = match (st.begun_at, st.input_since) {
+            (None, _) => now,
+            (Some(asked), _) if answer.is_some() || !active => asked + every,
+            (Some(asked), Some(input)) => (asked + patience).max(input + PACE_INPUT),
+            (Some(asked), None) => asked + every.max(PACE_UNANSWERED),
         };
         if due > now {
             return Some(due);
         }
+        if let Some(took) = answer {
+            st.frame_cost = (st.frame_cost * 3 + took) / 4;
+        }
         st.begun_at = Some(now);
+        st.input_since = None;
         drop(st);
         host.send_external_begin_frame();
         Some(now + every)
@@ -1347,7 +1384,21 @@ impl Page {
 
     // Input given: its frames asked for at its full rate again.
     fn touched(&self) {
-        self.shared.state.borrow_mut().input_at = Some(std::time::Instant::now());
+        let mut st = self.shared.state.borrow_mut();
+        st.input_at = Some(std::time::Instant::now());
+        st.input_since = st.input_since.or(st.input_at);
+    }
+
+    // Acted on, a click or a key: a tab that was opened as a popup is the user's own from then on
+    // (not closed as it goes on to an address the popup rules name: a link followed in it an hour later).
+    fn acted(&self) {
+        let mut st = self.shared.state.borrow_mut();
+        st.input_at = Some(std::time::Instant::now());
+        st.input_since = st.input_since.or(st.input_at);
+        st.acted_at = st.input_at;
+        if let Some(web) = &mut st.web {
+            web.opened_by = None;
+        }
     }
 
     /// Hidden (not drawn, its timers slowed) or shown again.
@@ -1438,7 +1489,7 @@ impl Page {
 
     /// `button`: 0 left, 1 middle, 2 right.
     pub fn mouse_button(&self, x: i32, y: i32, flags: u32, button: u8, up: bool, clicks: i32) {
-        self.touched();
+        self.acted();
         let button = match button {
             1 => MouseButtonType::MIDDLE,
             2 => MouseButtonType::RIGHT,
@@ -1458,7 +1509,7 @@ impl Page {
 
     /// A key down or up: its Windows key code (keys.rs) and the system's.
     pub fn key(&self, down: bool, windows_code: i32, native_code: i32, flags: u32) {
-        self.touched();
+        self.acted();
         let event = KeyEvent {
             size: std::mem::size_of::<KeyEvent>(),
             type_: if down { KeyEventType::RAWKEYDOWN } else { KeyEventType::KEYUP },
@@ -1474,6 +1525,7 @@ impl Page {
 
     /// A character typed as a key does (Enter's: a new line in a text area).
     pub fn char(&self, code: u16, windows_code: i32, flags: u32) {
+        self.acted();
         let event = KeyEvent { size: std::mem::size_of::<KeyEvent>(), type_: KeyEventType::CHAR, modifiers: flags, windows_key_code: windows_code, character: code, unmodified_character: code, ..Default::default() };
         if let Some(h) = self.host() {
             h.send_key_event(Some(&event));
@@ -1483,7 +1535,7 @@ impl Page {
     /// Text typed. (As text, not as keys: CEF on Linux would make each character from a
     /// key's Windows code, US style; this way any text comes through: é, þ, 字.)
     pub fn text(&self, text: &str) {
-        self.touched();
+        self.acted();
         if let Some(h) = self.host() {
             h.ime_commit_text(Some(&text.into()), Some(&Range { from: u32::MAX, to: u32::MAX }), 0);
         }

@@ -53,8 +53,8 @@
     const lines = text.split(/\r?\n/), variants = [];
     lines.forEach((line, i) => {
       if (line.startsWith("#EXT-X-MEDIA:")) {
-        const u = /URI="([^"]+)"/.exec(line)?.[1];
-        if (u && (u = abs(u, url))) parts.add(u);
+        const u = /URI="([^"]+)"/.exec(line)?.[1], part = u && abs(u, url);
+        if (part) parts.add(part);
       }
       if (!line.startsWith("#EXT-X-STREAM-INF:")) return;
       const next = lines.slice(i + 1).find((l) => l.trim() && !l.startsWith("#"))?.trim();
@@ -95,14 +95,36 @@
     });
     return xhrOpen.apply(this, args);
   });
+  // A response's text if it's a playlist's, read from a copy of it: a megabyte at most, and given up at
+  // its first piece unless that begins as one does (`sure`: its type says it is one). Not all of whatever
+  // it is (an event stream's, kept for as long as it lasted; a download's, read twice).
+  async function playlistText(copy, sure) {
+    const reader = copy.body.getReader(), pieces = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!pieces.length && !sure && !/^﻿?\s*(#EXTM3U|<\?xml|<MPD)/i.test(new TextDecoder().decode(value.subarray(0, 64)))) return null;
+        pieces.push(value);
+        if ((size += value.length) > 1 << 20) return null;
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+    const all = new Uint8Array(size);
+    let at = 0;
+    for (const piece of pieces) all.set(piece, at), (at += piece.length);
+    return new TextDecoder().decode(all);
+  }
   const nativeFetch = globalThis.fetch;
   globalThis.fetch = nat(function fetch(...args) {
     return nativeFetch.apply(this, args).then((res) => {
       try {
         const type = res.headers.get("content-type") || "", size = Number(res.headers.get("content-length") || 0);
         file(res.url, type, size, res.status);
-        if (/mpegurl|dash\+xml|xml|text\/|octet-stream|^$/i.test(type) && !/video|audio|image/i.test(type) && (!size || size < 1 << 20)) {
-          res.clone().text().then((t) => heard(res.url, t), () => {});
+        if (/mpegurl|dash\+xml|xml|text\/|octet-stream|^$/i.test(type) && !/video|audio|image|event-stream/i.test(type) && (!size || size < 1 << 20) && res.body) {
+          playlistText(res.clone(), /mpegurl|dash\+xml/i.test(type)).then((t) => t && heard(res.url, t), () => {});
         } else if (unknownType(type) && res.status === 200 && !piece(res.url, 200) && size > 1 << 16 && res.body) {
           // (Its first bytes only, from a copy: the page's own reading untouched.)
           const reader = res.clone().body.getReader();

@@ -99,7 +99,8 @@ pub struct WebState {
     pub discarded: bool,
     /// The page that opened it, if it's a popup (its address: the lists' popup rules, as it goes on).
     pub opened_by: Option<String>,
-    #[cfg(target_os = "linux")]
+    /// When the app last asked for its selection ({"copy"}): what it then says it copied is taken.
+    pub copy_asked: Option<Instant>,
     /// Its volume, 0 to 1 (None: 1), and muted: the app's ({"volume"}, {"mute"}); Chromium's sound
     /// and its pages' media (volume.js).
     pub volume: Option<f64>,
@@ -376,6 +377,11 @@ pub fn set_root(path: &Path) {
     *ROOT.write().unwrap() = Some(path.to_path_buf());
 }
 
+/// Whether `browser`'s profile is one in memory (a private window's: nothing of it kept).
+pub fn in_memory(browser: Option<&Browser>) -> bool {
+    browser.and_then(|b| b.host()).and_then(|h| h.request_context()).is_some_and(|c| CefString::from(&c.cache_path()).to_string().is_empty())
+}
+
 /// The request context (cookies, storage, cache) of profile `name`.
 pub fn context(name: &str) -> Option<RequestContext> {
     let name = if name.is_empty() { "default" } else { name };
@@ -476,7 +482,7 @@ fn pending(opener: &Shared) -> (Shared, u64) {
 }
 
 /// What's passed to a view's page's process with it: it's a web page (no window.salir there), where
-/// its scriptlets are, whether mpv plays its video. (With the page, not on the process's command
+/// its scriptlets are. (With the page, not on the process's command
 /// line: a process Chromium started before, a spare one, would have none of it.)
 pub fn extra_info() -> Option<DictionaryValue> {
     let d = dictionary_value_create()?;
@@ -568,7 +574,7 @@ pub fn cosmetic_path() -> Option<String> {
 
 // Sites left as they are (the app's file: a JSON array of hosts): nothing refused in a page there
 // (the blocklist's, the filters', their popup rules), nothing put in it or its frames (page.js,
-// notify.js, mpv's video, privacy.js, scriptlets). Read again as the app says it's changed, and by
+// notify.js, privacy.js, scriptlets). Read again as the app says it's changed, and by
 // page processes as their pages start, if it has.
 static UNBLOCKED: RwLock<Option<(String, Arc<HashSet<String>>)>> = RwLock::new(None);
 
@@ -1086,11 +1092,14 @@ wrap_download_handler! {
             let (Some(item), Some(callback)) = (download_item, callback) else { return 0 };
             // Handed off (the view's "handOff"): the app's to download (a download manager's), not
             // here; but what the app itself asks for here ({download: url}: one it couldn't hand on).
+            // (Asked for by the address it was: one that redirects comes here by another, and was handed
+            // off after all, again and again as each answer redirected somewhere new.)
             let url = CefString::from(&item.url()).to_string();
+            let original = CefString::from(&item.original_url()).to_string();
             if let Some(web) = &mut self.shared.state.borrow_mut().web
                 && web.hand_off
                 && (url.starts_with("http://") || url.starts_with("https://"))
-                && !web.downloading.remove(&url)
+                && !(web.downloading.remove(&original) | web.downloading.remove(&url))
             {
                 let name = suggested_name.map(|n| n.to_string()).unwrap_or_default();
                 web.events.push(json!({ "handOff": { "url": url, "name": name, "mime": CefString::from(&item.mime_type()).to_string(), "size": item.total_bytes() } }));
@@ -1390,6 +1399,9 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
             args.set_bool(0, m.get("cut").and_then(Value::as_bool).unwrap_or(false) as i32);
         }
         f.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+        if let Some(web) = &mut shared.state.borrow_mut().web {
+            web.copy_asked = Some(Instant::now());
+        }
     }
     // Paste: the text typed in where the page's caret is (the desktop's clipboard is the app's to read).
     if let (Some(text), Some(h)) = (str_of("paste"), &host) {

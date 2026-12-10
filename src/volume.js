@@ -2,8 +2,7 @@
 // <video> played at the page's own volume times the tab's (`scale`, 0 to 1), and its Web Audio.
 // The page sees its own (volume reads back as it set it). Put in each page as it starts
 // (browser.rs: the scale its process was told), and run by salir in each frame as it starts
-// loading and as the volume changes; a call again sets the scale. (Video mpv plays, salir's video.js: the tab's volume applied by salir to
-// mpv instead.)
+// loading and as the volume changes; a call again sets the scale.
 ((scale) => {
   const K = Symbol.for("salir.volume");
   if (!globalThis[K]) {

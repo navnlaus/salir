@@ -100,11 +100,23 @@ pub fn install(context: &V8Context) {
 
 /// A page's message (MESSAGE), from frame `frame`: the app's event, if it's one; the frame each
 /// notification's from kept in `frames` (its click told there).
-pub fn from_page(op: &str, data: &str, frame: &str, frames: &mut HashMap<String, String>) -> Option<Value> {
+///
+/// `origin`: the frame's own (its address's: not the page's word for it, which a page can make
+/// anything, another site's name on the question and on the notification). One's shown only where
+/// the app has said yes for that origin: the page's script (notify.js) keeps to that too, but it
+/// runs in the page, which can call around it. `private`: a profile in memory's, which shows none.
+pub fn from_page(op: &str, data: &str, frame: &str, origin: &str, private: bool, frames: &mut HashMap<String, String>) -> Option<Value> {
     let mut v: Value = serde_json::from_str(data).ok()?;
+    if !origin.starts_with("http") {
+        return None;
+    }
     match op {
-        "ask" => Some(json!({ "notificationAsk": { "origin": v.get("origin")? } })),
+        "ask" => Some(json!({ "notificationAsk": { "origin": origin } })),
         "show" => {
+            if private || DECISIONS.read().unwrap().as_ref().and_then(|d| d.get(origin)) != Some(&Value::Bool(true)) {
+                return None;
+            }
+            v.as_object_mut()?.insert("origin".into(), origin.into());
             let id = v.get("id")?.as_str()?.to_string();
             if frames.len() > 500 {
                 frames.clear(); // (old ones: their clicks not told)
@@ -132,6 +144,17 @@ fn in_frames(browser: &Browser, code: &str) {
 /// The app's decisions (origin -> true, false, or null: forgotten): kept, and told to `browser`'s
 /// pages (their processes, for pages made after; the pages there now).
 pub fn decide(browser: Option<&Browser>, decisions: &Map<String, Value>) {
+    // (A private window's answers are its own pages': not kept, where the other windows' pages
+    // would have them, "no" for a site never asked about there.)
+    if crate::web::in_memory(browser) {
+        if let Some(browser) = browser {
+            for (origin, d) in decisions {
+                let d = if d.is_boolean() { d.to_string() } else { "null".into() };
+                in_frames(browser, &format!("window[Symbol.for('salir.notify')]?.('decided', {}, {d})", Value::String(origin.clone())));
+            }
+        }
+        return;
+    }
     {
         let mut all = DECISIONS.write().unwrap();
         let all = all.get_or_insert_with(Map::new);
