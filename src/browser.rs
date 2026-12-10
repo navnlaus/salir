@@ -144,10 +144,18 @@ wrap_app! {
             // Every page may play sound at once (Chromium's rule is a click in the page first: a stream
             // opened again, the browser started again, began muted).
             command_line.append_switch_with_value(Some(&"autoplay-policy".into()), Some(&"no-user-gesture-required".into()));
-            // SALIR_CHROMIUM_FLAGS="name=value name": Chromium's own switches, passed on.
+            // SALIR_CHROMIUM_FLAGS="name=value name": Chromium's own switches, passed on. Features
+            // (enable-features, disable-features) added to those already given (salir's own, an
+            // earlier one's), not put in their place.
             for switch in std::env::var("SALIR_CHROMIUM_FLAGS").unwrap_or_default().split_whitespace() {
                 let switch = switch.trim_start_matches('-');
                 match switch.split_once('=') {
+                    Some((name @ ("enable-features" | "disable-features"), value)) => {
+                        let key: CefString = name.into();
+                        let already = CefString::from(&command_line.switch_value(Some(&key))).to_string();
+                        let all = already.split(',').chain(value.split(',')).filter(|f| !f.is_empty()).collect::<Vec<_>>().join(",");
+                        command_line.append_switch_with_value(Some(&key), Some(&all.as_str().into()));
+                    }
                     Some((name, value)) => command_line.append_switch_with_value(Some(&name.into()), Some(&value.into())),
                     None => command_line.append_switch(Some(&switch.into())),
                 }
