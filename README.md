@@ -225,7 +225,19 @@ CEF: the page's told too, through `salir.on`, as a web view tells its app:
 `SALIR_LOG=1` or `verbose` (CEF's log, in its cache folder: `chrome_debug.log`),
 `SALIR_CHROMIUM_FLAGS="name=value …"` (Chromium's switches),
 `SALIR_SHARED_TEXTURES=0` (pages' frames through memory, not shared on the GPU:
-slower, a copy each frame; for when a driver misbehaves with shared textures).
+slower, a copy each frame; for when a driver misbehaves with shared textures),
+`SALIR_BEGIN_FRAMES=chromium` (off-screen pages' frames started by Chromium's own
+timer, not paced by salir: see below), `SALIR_FPS=N` (pages' frames a second, not
+the screen's refresh rate).
+
+Off-screen pages' frames are asked for by salir (CEF's external begin frames):
+at the screen's rate while they come, the next only once the last has come (or
+100 ms have passed: a page with nothing new draws nothing), and ten times a second
+once a page has had no frame or input for a second. A page slower than the screen
+(a heavy WebGPU one) is so asked for frames as fast as it makes them, and each is
+shown. Started by Chromium's timer at the screen's rate instead, it went on
+starting frames it couldn't finish, and the capture of them for salir fell behind:
+a few a second reached the window while the page counted 50.
 
 A direct window's input reaches Chromium as salir does CEF's work, so salir
 does it every 4 ms while one is open (every 33 ms at most otherwise, and when

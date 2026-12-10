@@ -449,6 +449,18 @@ const IMPORTED_KEPT: usize = 8;
 // one no frame's followed this long, the last one's (app.rs: read_pages).
 const SCROLL_WITH_PAINT: std::time::Duration = std::time::Duration::from_millis(3);
 pub const SCROLL_SETTLED: std::time::Duration = std::time::Duration::from_millis(30);
+// Pages' frames paced by salir (Page::pace): active for this long after a frame or input; idle,
+// asked for every PACE_IDLE; a frame asked for and not come, asked for again after PACE_UNANSWERED.
+const PACE_ACTIVE: std::time::Duration = std::time::Duration::from_secs(1);
+const PACE_IDLE: std::time::Duration = std::time::Duration::from_millis(100);
+const PACE_UNANSWERED: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Off-screen pages' frames asked for by salir (external begin frames: Page::pace), not started
+/// by Chromium's timer; SALIR_BEGIN_FRAMES=chromium: Chromium's (at the screen's rate, as before).
+pub fn paced() -> bool {
+    static PACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PACED.get_or_init(|| std::env::var("SALIR_BEGIN_FRAMES").as_deref() != Ok("chromium"))
+}
 
 /// What a window and its page share (all on the main thread: CEF's callbacks come
 /// from work(), called there).
@@ -507,6 +519,11 @@ pub struct PageState {
     pub shown_scroll: (f64, f64),
     pub painted_at: Option<std::time::Instant>,
     pub scrolled_at: Option<std::time::Instant>,
+    /// Its frames asked for by salir (external begin frames: pace()): when it was last asked, when
+    /// a frame (any: its popup's too) last came, and when it was last given input.
+    pub(crate) begun_at: Option<std::time::Instant>,
+    pub(crate) frame_at: Option<std::time::Instant>,
+    pub(crate) input_at: Option<std::time::Instant>,
 }
 
 impl PageState {
@@ -636,6 +653,7 @@ wrap_render_handler! {
                 state.painted_at = Some(std::time::Instant::now());
             }
             state.last[(type_ == PaintElementType::POPUP) as usize] = Some(key);
+            state.frame_at = Some(std::time::Instant::now());
             state.settle_at = Some(std::time::Instant::now() + SETTLE);
             trace!("{} painted, shared: {width}×{height}", if type_ == PaintElementType::POPUP { "popup" } else { "page" });
         }
@@ -660,6 +678,7 @@ wrap_render_handler! {
                 state.shown_scroll = state.scroll;
                 state.painted_at = Some(std::time::Instant::now());
             }
+            state.frame_at = Some(std::time::Instant::now());
             trace!("page painted, through memory: {w}×{h}");
         }
     }
@@ -790,6 +809,7 @@ wrap_life_span_handler! {
             let shared = crate::web::popup(&self.shared, &url, &opener, target_disposition);
             window_info.windowless_rendering_enabled = 1;
             window_info.shared_texture_enabled = shared_textures() as _;
+            window_info.external_begin_frame_enabled = paced() as _;
             settings.windowless_frame_rate = frame_rate(&self.shared);
             settings.background_color = WEB_BACKGROUND;
             *client = Some(web_client(&shared));
@@ -1236,6 +1256,7 @@ impl Page {
             // on the GPU (on_accelerated_paint): slower, but no GPU memory shared between
             // Chromium's process and this one (for telling whether that's what upsets a driver).
             shared_texture_enabled: shared_textures() as _,
+            external_begin_frame_enabled: paced() as _,
             ..Default::default()
         };
         browser_host_create_browser_sync(Some(&window_info), Some(&mut client), Some(&url.into()), Some(&settings), None, None).map(|browser| Page { browser: Some(browser), view: None, shared: shared.clone() })
@@ -1249,7 +1270,7 @@ impl Page {
         }
         let url = "about:blank";
         let settings = BrowserSettings { windowless_frame_rate: frame_rate(shared), background_color: WEB_BACKGROUND, ..Default::default() };
-        let window_info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: shared_textures() as _, ..Default::default() };
+        let window_info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: shared_textures() as _, external_begin_frame_enabled: paced() as _, ..Default::default() };
         let mut extra = crate::web::extra_info();
         let mut context = context;
         // (Made when its profile's ready: a new one's isn't at once. Its browser comes to
@@ -1274,6 +1295,46 @@ impl Page {
         if let Some(h) = self.host() {
             h.set_windowless_frame_rate(rate);
         }
+    }
+
+    /// Its next frame asked for, if it's due (an off-screen page's, its frames paced by salir:
+    /// paced()); when to look again. None: not paced (hidden, a direct window's, not made yet).
+    /// At its screen's rate while its frames come; the next asked for only once the last has come
+    /// (or a while has passed: a page with nothing new draws nothing). A page slower than that rate
+    /// (a heavy WebGPU one) is asked for frames as fast as it makes them, and each is shown:
+    /// Chromium's own timer, at the screen's rate, would go on starting frames it couldn't finish,
+    /// and its capture of them for us fell to a few a second (the page's own count at 50). Idle (no
+    /// frame or input for a while): asked now and then, for what starts by itself (a timer's).
+    pub fn pace(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if !paced() || self.view.is_some() {
+            return None;
+        }
+        let host = self.host()?;
+        let rate = frame_rate(&self.shared);
+        let mut st = self.shared.state.borrow_mut();
+        if st.hidden || st.closed {
+            return None;
+        }
+        let interval = std::time::Duration::from_secs_f64(1.0 / rate as f64);
+        let active = [st.frame_at, st.input_at].into_iter().flatten().any(|t| now.saturating_duration_since(t) < PACE_ACTIVE);
+        let every = if active { interval } else { PACE_IDLE };
+        let due = match st.begun_at {
+            None => now,
+            Some(asked) if st.frame_at.is_some_and(|f| f >= asked) || !active => asked + every,
+            Some(asked) => asked + every.max(PACE_UNANSWERED),
+        };
+        if due > now {
+            return Some(due);
+        }
+        st.begun_at = Some(now);
+        drop(st);
+        host.send_external_begin_frame();
+        Some(now + every)
+    }
+
+    // Input given: its frames asked for at its full rate again.
+    fn touched(&self) {
+        self.shared.state.borrow_mut().input_at = Some(std::time::Instant::now());
     }
 
     /// Hidden (not drawn, its timers slowed) or shown again.
@@ -1356,6 +1417,7 @@ impl Page {
     }
 
     pub fn mouse_move(&self, x: i32, y: i32, flags: u32, leave: bool) {
+        self.touched();
         if let Some(h) = self.host() {
             h.send_mouse_move_event(Some(&MouseEvent { x, y, modifiers: flags }), leave as _);
         }
@@ -1363,6 +1425,7 @@ impl Page {
 
     /// `button`: 0 left, 1 middle, 2 right.
     pub fn mouse_button(&self, x: i32, y: i32, flags: u32, button: u8, up: bool, clicks: i32) {
+        self.touched();
         let button = match button {
             1 => MouseButtonType::MIDDLE,
             2 => MouseButtonType::RIGHT,
@@ -1374,6 +1437,7 @@ impl Page {
     }
 
     pub fn wheel(&self, x: i32, y: i32, flags: u32, dx: i32, dy: i32) {
+        self.touched();
         if let Some(h) = self.host() {
             h.send_mouse_wheel_event(Some(&MouseEvent { x, y, modifiers: flags }), dx, dy);
         }
@@ -1381,6 +1445,7 @@ impl Page {
 
     /// A key down or up: its Windows key code (keys.rs) and the system's.
     pub fn key(&self, down: bool, windows_code: i32, native_code: i32, flags: u32) {
+        self.touched();
         let event = KeyEvent {
             size: std::mem::size_of::<KeyEvent>(),
             type_: if down { KeyEventType::RAWKEYDOWN } else { KeyEventType::KEYUP },
@@ -1405,6 +1470,7 @@ impl Page {
     /// Text typed. (As text, not as keys: CEF on Linux would make each character from a
     /// key's Windows code, US style; this way any text comes through: é, þ, 字.)
     pub fn text(&self, text: &str) {
+        self.touched();
         if let Some(h) = self.host() {
             h.ime_commit_text(Some(&text.into()), Some(&Range { from: u32::MAX, to: u32::MAX }), 0);
         }

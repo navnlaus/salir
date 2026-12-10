@@ -1533,6 +1533,16 @@ impl ApplicationHandler<Event> for App {
                 }
             }
         }
+        // Pages' next frames asked for, as they're due (Page::pace: salir paces them, not Chromium).
+        let now = Instant::now();
+        for w in self.windows.values() {
+            let webs = w.embeds.iter().filter_map(|e| if let Imp::Web { page, .. } = &e.imp { Some(page) } else { None });
+            for page in w.page.iter().chain(webs) {
+                if let Some(at) = page.pace(now) {
+                    settle = Some(settle.map_or(at, |s: Instant| s.min(at)));
+                }
+            }
+        }
         let mut next = PUMP_AT.lock().unwrap().unwrap_or(now + interval).min(PUMPED.lock().unwrap().unwrap_or(now) + interval);
         if let Some(at) = settle {
             next = next.min(at);
