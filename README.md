@@ -204,8 +204,10 @@ driven by JSON as mpv's own nodes.
 JSON lines, commands on stdin, events on stdout (`src/control.rs`):
 
 ```
-→ {"open": {"id": "w1", "url": "…", "title"?, "initial_title"?, "width"?, "height"?, "app_id"?, "background"?: [r, g, b, a], "direct"?: true, "files"?: true}}
+→ {"open": {"id": "w1", "url": "…", "title"?, "initial_title"?, "width"?, "height"?, "app_id"?, "background"?: [r, g, b, a], "direct"?: true, "files"?: true, "web"?: "profile"}}
                        (initial_title: the title till the page sets its own: a window rule's to match)
+                       (web: a direct window's page a web page, not the app's: no window.salir,
+                        web profile "profile"'s cookies and storage (a web view's: "default"…))
 → {"send": {"window": "w1", "message": …}}        (salir.on in the page)
 → {"close": "w1"}      → {"quit": true}             (or stdin closed)
 → {"trust_certificate": "-----BEGIN CERTIFICATE-----…"}   (as --trust-certificate)

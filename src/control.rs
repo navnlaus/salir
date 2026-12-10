@@ -62,6 +62,10 @@ fn parse(v: &Value) -> Result<Command, String> {
         }
         w.direct = o.get("direct").and_then(Value::as_bool).unwrap_or(false);
         w.files = o.get("files").and_then(Value::as_bool).unwrap_or(false);
+        w.web = o.get("web").and_then(s);
+        if w.web.is_some() && (w.files || !w.direct) {
+            return Err("open: web: a direct window's only, and not with files".into());
+        }
         if let Some(b) = o.get("background").and_then(|b| serde_json::from_value::<[f64; 4]>(b.clone()).ok()) {
             w.background = b;
         }

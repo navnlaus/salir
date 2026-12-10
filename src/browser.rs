@@ -1223,6 +1223,8 @@ pub struct DirectWindow {
     pub width: i32,
     pub height: i32,
     pub app_id: Option<String>,
+    /// A web page's, in this web profile (WindowOptions::web): not an app's page.
+    pub web: Option<String>,
 }
 
 /// A page, and what's done to it: off screen (drawn into the window salir composes), or
@@ -1246,7 +1248,12 @@ impl Page {
         let files_origin = files.then(|| origin(url).to_string());
         let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false, None, Some(shared.clone())), Dialogs::new(shared.clone()), files_origin, None);
         if let Some(direct) = direct {
-            let view = browser_view_create(Some(&mut client), Some(&url.into()), Some(&settings), None, None, Some(&mut PlainView::new()))?;
+            // (A web page's: marked so, no window.salir in it; its profile's cookies, storage.)
+            let (mut extra, mut context) = match &direct.web {
+                Some(profile) => (crate::web::extra_info(), Some(crate::web::context(profile)?)),
+                None => (None, None),
+            };
+            let view = browser_view_create(Some(&mut client), Some(&url.into()), Some(&settings), extra.as_mut(), context.as_mut(), Some(&mut PlainView::new()))?;
             window_create_top_level(Some(&mut DirectDelegate::new(view.clone(), shared.clone(), direct.title, direct.width, direct.height, direct.app_id)))?;
             return Some(Page { browser: None, view: Some(view), shared: shared.clone() });
         }

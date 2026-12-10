@@ -64,11 +64,16 @@ pub struct WindowOptions {
     /// other programs, say. Its own page alone (the top frame, the window's origin): it gets to
     /// read them, so only for an app's own pages, never a web page.
     pub files: bool,
+    /// A web page, not an app's (direct windows: a page of a browser's in a window of its own,
+    /// Chromium's): no window.salir in it, in web profile `web` (web.rs: its cookies, storage,
+    /// "default" a browser's own, "private…" in memory). What it opens elsewhere comes as
+    /// {"popup": {window, url}}, for the app to open.
+    pub web: Option<String>,
 }
 
 impl WindowOptions {
     pub fn new(id: impl Into<String>, url: impl Into<String>) -> WindowOptions {
-        WindowOptions { id: id.into(), url: url.into(), title: None, initial_title: None, width: 1280, height: 800, app_id: None, background: [0.0, 0.0, 0.0, 1.0], direct: false, files: false }
+        WindowOptions { id: id.into(), url: url.into(), title: None, initial_title: None, width: 1280, height: 800, app_id: None, background: [0.0, 0.0, 0.0, 1.0], direct: false, files: false, web: None }
     }
 }
 
