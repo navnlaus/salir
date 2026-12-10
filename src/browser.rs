@@ -743,9 +743,15 @@ wrap_display_handler! {
             1
         }
 
-        fn on_console_message(&self, _browser: Option<&mut Browser>, _level: LogSeverity, message: Option<&CefString>, source: Option<&CefString>, line: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
-            // SALIR_CONSOLE=1: pages' console, on stderr.
-            if std::env::var_os("SALIR_CONSOLE").is_some() {
+        fn on_console_message(&self, _browser: Option<&mut Browser>, level: LogSeverity, message: Option<&CefString>, source: Option<&CefString>, line: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
+            // SALIR_CONSOLE=1: pages' console, on stderr; "errors" (salir run from the command line,
+            // main.rs): their warnings and errors alone.
+            let shown = match std::env::var("SALIR_CONSOLE").as_deref() {
+                Err(_) => false,
+                Ok("errors") => level == LogSeverity::WARNING || level == LogSeverity::ERROR || level == LogSeverity::FATAL,
+                Ok(_) => true,
+            };
+            if shown {
                 eprintln!("console: {} ({}:{line})", message.map(|m| m.to_string()).unwrap_or_default(), source.map(|s| s.to_string()).unwrap_or_default());
             }
             1

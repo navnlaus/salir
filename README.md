@@ -54,14 +54,17 @@ calls are all in `src/browser.rs`.
 ```sh
 salir page.html                              # a window with the page
 salir --plugin video=libmyvideo.so app.html  # embeds of kind "video" from a plugin
-salir --direct game.html                     # Chromium's own window: no compositing, no embeds
+salir --direct game.html                     # Chromium's own window: no compositing, no embeds; WebGPU on
 salir --control                              # driven by another program (below)
 ```
 
 Options: `--title`, `--size WxH`, `--app-id ID` (Wayland's, for window rules),
 `--name NAME` (its data: `~/.cache/NAME`), `--data DIR` (its data anywhere),
 `--trust-certificate FILE` (a certificate, PEM, whose errors are let through:
-that one alone — an app's own server's, for HTTPS on 127.0.0.1, say).
+that one alone — an app's own server's, for HTTPS on 127.0.0.1, say),
+`--webgpu` (WebGPU in pages: Chromium keeps it off on Linux, and on GPUs it
+blocklists; `--direct` turns it on, `--no-webgpu` keeps it off). From the
+command line, a page's console warnings and errors are printed (`SALIR_CONSOLE=1`: all it says).
 
 ### In the page
 

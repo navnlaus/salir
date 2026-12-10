@@ -3,7 +3,9 @@
 //!   --plugin KIND=PATH   embeds of KIND from a plugin (include/salir.h); again for more
 //!   --control            driven through stdin/stdout, JSON lines (src/control.rs)
 //!   --direct             the page in a window of its own, drawn and shown by Chromium:
-//!                        no compositing, no embeds (a WebGPU game, an app's UI)
+//!                        no compositing, no embeds (a WebGPU game, an app's UI); WebGPU on
+//!   --webgpu             WebGPU in pages (Chromium's enable-unsafe-webgpu, ignore-gpu-blocklist);
+//!   --no-webgpu          or not, with --direct
 //!   --title TITLE        the window's (else the page's)
 //!   --size WxH           in CSS pixels (1280x800)
 //!   --app-id ID          its Wayland app id, for window rules
@@ -42,13 +44,26 @@ fn main() -> ExitCode {
         i += 1;
     }
     let control = args.iter().any(|a| a == "--control");
+    let direct = args.iter().any(|a| a == "--direct");
+    // (Set for CEF as it starts, read in this process only: before any thread of its.)
+    // WebGPU in the page: --webgpu, and --direct's (a WebGPU game's) unless --no-webgpu. Chromium
+    // keeps it off on Linux, and from its blocklisted GPUs: a page without it sees "No available
+    // adapters" and, often, waits for it.
+    if (args.iter().any(|a| a == "--webgpu") || direct) && !args.iter().any(|a| a == "--no-webgpu") {
+        let flags = std::env::var("SALIR_CHROMIUM_FLAGS").unwrap_or_default();
+        unsafe { std::env::set_var("SALIR_CHROMIUM_FLAGS", format!("{flags} enable-unsafe-webgpu ignore-gpu-blocklist")) };
+    }
+    // A page's warnings and errors (its console's) on stderr, from the command line (SALIR_CONSOLE=1: all it says).
+    if !control && std::env::var_os("SALIR_CONSOLE").is_none() {
+        unsafe { std::env::set_var("SALIR_CONSOLE", "errors") };
+    }
     let url = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && ["--plugin", "--title", "--size", "--app-id", "--name", "--data", "--trust-certificate"].contains(&args[i - 1].as_str()))).map(|(_, a)| a).next_back();
     match url {
         Some(url) => {
             let mut w = WindowOptions::new("main", to_url(url));
             w.title = value(&args, "--title").map(str::to_owned);
             w.app_id = value(&args, "--app-id").map(str::to_owned);
-            w.direct = args.iter().any(|a| a == "--direct");
+            w.direct = direct;
             if let Some((width, height)) = value(&args, "--size").and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
                 (w.width, w.height) = (width, height);
             }
@@ -76,6 +91,6 @@ fn to_url(s: &str) -> String {
 }
 
 fn usage(what: &str) -> ExitCode {
-    eprintln!("salir: {what}\nusage: salir [--plugin KIND=PATH]... [--control] [--direct] [--title T] [--size WxH] [--app-id ID] [--name NAME] [--data DIR] [--trust-certificate FILE] [URL or file]");
+    eprintln!("salir: {what}\nusage: salir [--plugin KIND=PATH]... [--control] [--direct] [--webgpu | --no-webgpu] [--title T] [--size WxH] [--app-id ID] [--name NAME] [--data DIR] [--trust-certificate FILE] [URL or file]");
     ExitCode::from(2)
 }
