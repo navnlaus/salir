@@ -179,6 +179,14 @@ pub fn created(shared: &Shared, browser: &Browser) {
     }
 }
 
+/// A direct window's web page made: its profile's privacy settings, as a view's (it may be the
+/// profile's first page in this salir, a private one's).
+pub fn direct_created(browser: &Browser) {
+    if let Some(ctx) = browser.host().and_then(|h| h.request_context()) {
+        privacy_prefs(&ctx);
+    }
+}
+
 // A profile's: Do Not Track; third parties' cookies refused; WebRTC by the public address only
 // (not the machine's local ones); English (US) asked for, as most do.
 fn privacy_prefs(ctx: &RequestContext) {
@@ -400,6 +408,60 @@ pub fn context(name: &str) -> Option<RequestContext> {
     })
 }
 
+thread_local! {
+    // Each profile's pages (views, the pages they opened, direct windows'): how many, and since
+    // when none.
+    static PROFILE_PAGES: RefCell<HashMap<String, (usize, Option<Instant>)>> = RefCell::new(HashMap::new());
+}
+
+/// `shared`'s page is one of profile `name`'s (kept in its state, till it's closed: profile_left).
+pub fn profile_taken(shared: &Shared, name: &str) {
+    let name = if name.is_empty() { "default" } else { name };
+    shared.state.borrow_mut().profile = Some(name.to_string());
+    PROFILE_PAGES.with(|p| {
+        let mut p = p.borrow_mut();
+        let entry = p.entry(name.to_string()).or_default();
+        *entry = (entry.0 + 1, None);
+    });
+}
+
+/// A page of profile `name` closed.
+pub fn profile_left(name: &str) {
+    PROFILE_PAGES.with(|p| {
+        if let Some(entry) = p.borrow_mut().get_mut(name) {
+            entry.0 = entry.0.saturating_sub(1);
+            if entry.0 == 0 {
+                entry.1 = Some(Instant::now());
+            }
+        }
+    });
+}
+
+// A profile in memory (a private window's) with no page left for a while: let go, its cookies and
+// storage with it. (Kept by name, it lasted as long as salir: a private window closed, another
+// opened hours later under the same name, had the first one's logins.) Not at once: the app's page
+// loading again has its views back in a moment.
+fn release_profiles() {
+    PROFILE_PAGES.with(|p| {
+        p.borrow_mut().retain(|name, (pages, since)| {
+            let over = *pages == 0 && since.is_some_and(|t| t.elapsed() > Duration::from_secs(30));
+            if over && name.starts_with("private") {
+                trace!("web profile {name}: let go");
+                CONTEXTS.with(|c| c.borrow_mut().remove(name));
+            }
+            !over
+        });
+    });
+}
+
+/// A browser gone: what was kept for its view to take (logins asked for, videos found), no one's now.
+/// (Left, each was looked through for every view, every turn.)
+pub fn browser_gone(browser: i32) {
+    AUTH_ASKS.lock().unwrap().retain(|(b, _)| *b != browser);
+    MEDIA_FOUND.lock().unwrap().retain(|(b, _)| *b != browser);
+    media_gone(browser);
+}
+
 /// A page a view opened, for a view to adopt (`id` its "popup" message's).
 pub fn adopt(id: u64) -> Option<Shared> {
     PENDING.with(|p| p.borrow_mut().remove(&id)).map(|(shared, _)| shared)
@@ -432,6 +494,7 @@ pub fn discard(id: u64) {
 
 /// Pages opened that no view adopted in time: closed.
 pub fn close_unadopted() {
+    release_profiles();
     let stale: Vec<Shared> = PENDING.with(|p| {
         let mut p = p.borrow_mut();
         let old: Vec<u64> = p.iter().filter(|(_, (_, at))| at.elapsed() > Duration::from_secs(30)).map(|(id, _)| *id).collect();
@@ -473,6 +536,10 @@ fn pending(opener: &Shared) -> (Shared, u64) {
         to.keys = from.keys.clone();
         to.downloads_dir = from.downloads_dir.clone();
     }
+    let profile = opener.state.borrow().profile.clone();
+    if let Some(profile) = profile {
+        profile_taken(&shared, &profile); // (its opener's)
+    }
     let id = NEXT_POPUP.with(|n| {
         *n.borrow_mut() += 1;
         *n.borrow()
@@ -484,9 +551,18 @@ fn pending(opener: &Shared) -> (Shared, u64) {
 /// What's passed to a view's page's process with it: it's a web page (no window.salir there), where
 /// its scriptlets are. (With the page, not on the process's command
 /// line: a process Chromium started before, a spare one, would have none of it.)
-pub fn extra_info() -> Option<DictionaryValue> {
+/// `profile`: its profile's name (one in memory, a private window's: its pages' addresses not in
+/// its process's note). `direct`: a direct window's page, with no view's app to hear what the
+/// scripts for one would say (notify.js: Chromium's own answer there).
+pub fn extra_info(profile: Option<&str>, direct: bool) -> Option<DictionaryValue> {
     let d = dictionary_value_create()?;
     d.set_bool(Some(&WEB_MARK.into()), 1);
+    if profile.is_some_and(|p| p.starts_with("private")) {
+        d.set_bool(Some(&PRIVATE_MARK.into()), 1);
+    }
+    if direct {
+        d.set_bool(Some(&DIRECT_MARK.into()), 1);
+    }
     if let Some(path) = cosmetic_path() {
         d.set_string(Some(&crate::cosmetic::SWITCH.into()), Some(&path.as_str().into()));
     }
@@ -501,6 +577,8 @@ pub fn extra_info() -> Option<DictionaryValue> {
 }
 
 pub const WEB_MARK: &str = "salir-web";
+pub const PRIVATE_MARK: &str = "salir-private";
+pub const DIRECT_MARK: &str = "salir-direct";
 /// A tab's volume in its pages (a function of the scale): volume.js.
 pub const VOLUME_JS: &str = include_str!("volume.js");
 /// salir → a page's process: its view's volume (a string, 0..1), for its pages made after.
@@ -781,6 +859,14 @@ fn media_found(browser: i32, item: Value) {
     let url = item["url"].as_str().unwrap_or_default().to_string();
     let mut seen = MEDIA_SEEN.lock().unwrap();
     let (parts, told) = seen.get_or_insert_with(HashMap::new).entry(browser).or_default();
+    // (A page that plays on for days, each piece under a new address: not all of them kept; one
+    // told again after that, at worst.)
+    if told.len() > 2000 {
+        told.clear();
+    }
+    if parts.len() > 2000 {
+        parts.clear();
+    }
     if parts.contains(&url) || !told.insert(url) {
         return;
     }
@@ -841,7 +927,27 @@ fn join_url(base: &str, u: &str) -> Option<String> {
     }
     let path = rest.split(['?', '#']).next()?;
     let dir = &path[..path.rfind('/').map_or(path.len(), |i| i + 1)];
-    Some(format!("{scheme}://{}{u}", if dir.contains('/') { dir.to_string() } else { format!("{dir}/") }))
+    let dir = if dir.contains('/') { dir.to_string() } else { format!("{dir}/") };
+    // ("../" and "./" in it gone up and through, as an address has them: "../audio/a.m3u8" was
+    // left in, and matched no request for the playlist it names.)
+    let (way, query) = u.find(['?', '#']).map_or((u, ""), |i| u.split_at(i));
+    if !way.split('/').any(|s| s == ".." || s == ".") {
+        return Some(format!("{scheme}://{dir}{u}"));
+    }
+    let (host, under) = dir.split_once('/')?;
+    let mut segments: Vec<&str> = under.split('/').filter(|s| !s.is_empty()).collect();
+    let last = way.rsplit('/').next().unwrap_or("");
+    for s in way.split('/') {
+        match s {
+            ".." => {
+                segments.pop();
+            }
+            "." | "" => {}
+            s => segments.push(s),
+        }
+    }
+    let slash = if matches!(last, "" | "." | "..") && !segments.is_empty() { "/" } else { "" };
+    Some(format!("{scheme}://{host}/{}{slash}{query}", segments.join("/")))
 }
 
 fn now_ms() -> u64 {
@@ -973,7 +1079,8 @@ wrap_resource_request_handler! {
                     _ => {}
                 }
             }
-            if std::env::var_os("SALIR_REQUESTS").is_none() {
+            static REQUESTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); // (read once: not for every request)
+            if !*REQUESTS.get_or_init(|| std::env::var_os("SALIR_REQUESTS").is_some()) {
                 return;
             }
             let code = response.map_or(0, |r| r.status());
@@ -984,7 +1091,11 @@ wrap_resource_request_handler! {
 
 /// Requests' handler for views: their privacy headers, the blocklist's and the filters' refusals.
 pub fn request_handler() -> Option<ResourceRequestHandler> {
-    Some(Blocker::new())
+    // (One a thread (CEF asks on its IO thread), handed out again: it keeps nothing; one was made for every request.)
+    thread_local! {
+        static HANDLER: ResourceRequestHandler = Blocker::new();
+    }
+    Some(HANDLER.with(|h| h.clone()))
 }
 
 // ---------------------------------------------------------------- handlers
@@ -1014,7 +1125,15 @@ wrap_load_handler! {
                 }
             }
             let volume = self.shared.state.borrow().web.as_ref().and_then(|w| w.volume).filter(|v| *v < 1.0);
-            if let (Some(volume), Some(f)) = (volume, frame) {
+            // (Not in a site left as it is, the tab's: nothing's put in its pages, nor their frames.)
+            let top = match (&frame, browser) {
+                (Some(f), _) if f.is_main() == 1 => CefString::from(&f.url()).to_string(),
+                (_, Some(b)) => b.main_frame().map(|m| CefString::from(&m.url()).to_string()).unwrap_or_default(),
+                _ => String::new(),
+            };
+            if let (Some(volume), Some(f)) = (volume, frame)
+                && !unblocked(&top)
+            {
                 f.execute_java_script(Some(&format!("{VOLUME_JS}({volume})").as_str().into()), None, 0);
             }
         }
@@ -1373,11 +1492,14 @@ pub fn command(shared: &Shared, browser: Option<Browser>, m: &Value) {
             web.volume = Some(volume);
         }
         let code = format!("{VOLUME_JS}({volume})");
+        let left = unblocked(&browser.main_frame().map(|m| CefString::from(&m.url()).to_string()).unwrap_or_default()); // (a site left as it is: nothing run in it)
         let mut ids = CefStringList::new();
         browser.frame_identifiers(Some(&mut ids));
         for id in ids.into_iter() {
             if let Some(f) = browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
-                f.execute_java_script(Some(&code.as_str().into()), None, 0);
+                if !left {
+                    f.execute_java_script(Some(&code.as_str().into()), None, 0);
+                }
                 if let Some(mut msg) = process_message_create(Some(&VOLUME.into())) {
                     if let Some(a) = msg.argument_list() {
                         a.set_string(0, Some(&volume.to_string().as_str().into()));

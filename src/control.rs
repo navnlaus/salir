@@ -55,10 +55,10 @@ fn parse(v: &Value) -> Result<Command, String> {
         w.initial_title = o.get("initial_title").and_then(s);
         w.app_id = o.get("app_id").and_then(s);
         if let Some(n) = o.get("width").and_then(Value::as_u64) {
-            w.width = n as u32;
+            w.width = n.clamp(1, 16384) as u32; // (none of 0, nor one beyond a texture's)
         }
         if let Some(n) = o.get("height").and_then(Value::as_u64) {
-            w.height = n as u32;
+            w.height = n.clamp(1, 16384) as u32;
         }
         w.direct = o.get("direct").and_then(Value::as_bool).unwrap_or(false);
         w.files = o.get("files").and_then(Value::as_bool).unwrap_or(false);

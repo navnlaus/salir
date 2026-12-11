@@ -192,6 +192,8 @@ thread_local! {
     static USERSCRIPTS: RefCell<HashMap<i32, String>> = RefCell::new(Default::default());
     // By browser: its volume as last told (web.rs: VOLUME), for its pages as they start.
     static VOLUMES: RefCell<HashMap<i32, f64>> = RefCell::new(Default::default());
+    // By browser: its profile's in memory (a private window's), it's a direct window's (web.rs: extra_info).
+    static MARKS: RefCell<HashMap<i32, (bool, bool)>> = RefCell::new(Default::default());
 }
 
 wrap_render_process_handler! {
@@ -208,6 +210,7 @@ wrap_render_process_handler! {
                     USERSCRIPTS.with(|u| u.borrow_mut().insert(browser.identifier(), scripts));
                 }
                 WEB_PAGES.with(|w| w.borrow_mut().insert(browser.identifier(), ((!cosmetic.is_empty()).then_some(cosmetic), (!unblocked.is_empty()).then_some(unblocked))));
+                MARKS.with(|m| m.borrow_mut().insert(browser.identifier(), (extra.bool(Some(&crate::web::PRIVATE_MARK.into())) == 1, extra.bool(Some(&crate::web::DIRECT_MARK.into())) == 1)));
                 crate::notify::page_created(browser.identifier(), CefString::from(&extra.string(Some(&crate::notify::SWITCH.into()))).to_string());
             }
         }
@@ -216,6 +219,7 @@ wrap_render_process_handler! {
             if let Some(browser) = browser {
                 WEB_PAGES.with(|w| w.borrow_mut().remove(&browser.identifier()));
                 VOLUMES.with(|v| v.borrow_mut().remove(&browser.identifier()));
+                MARKS.with(|m| m.borrow_mut().remove(&browser.identifier()));
                 USERSCRIPTS.with(|u| u.borrow_mut().remove(&browser.identifier()));
                 crate::notes::page_gone(browser.identifier());
                 crate::notify::page_destroyed(browser.identifier());
@@ -267,11 +271,16 @@ wrap_render_process_handler! {
         fn on_context_created(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             let web = browser.as_ref().and_then(|b| WEB_PAGES.with(|w| w.borrow().get(&b.identifier()).cloned()));
             let browser_id = browser.as_ref().map(|b| b.identifier());
+            let (private, direct) = browser_id.and_then(|id| MARKS.with(|m| m.borrow().get(&id).copied())).unwrap_or_default();
             // (This process's note: the page it runs, the app's or a web view's: notes.rs.)
             if let (Some(id), Some(f)) = (browser_id, frame.as_ref())
                 && f.is_main() == 1
             {
-                crate::notes::page(id, &CefString::from(&f.url()).to_string(), web.is_some());
+                // (Not a private window's: its addresses are written nowhere, a file for whoever
+                // lists processes neither.)
+                if !private {
+                    crate::notes::page(id, &CefString::from(&f.url()).to_string(), web.is_some());
+                }
                 // (A web view's: the app told which process its page is in.)
                 if web.is_some()
                     && let Some(mut msg) = process_message_create(Some(&crate::notes::PROCESS.into()))
@@ -328,12 +337,14 @@ wrap_render_process_handler! {
                     let (mut retval, mut exception) = (None, None);
                     context.eval(Some(&crate::web::PAGE_JS.into()), Some(&"salir://page.js".into()), 1, Some(&mut retval), Some(&mut exception));
                 }
-                // Web notifications, the app's (notify.rs).
-                if test != "nonotify" {
+                // Web notifications, the app's (notify.rs). (Not a direct window's page: no view's app
+                // hears it there, and what it asked was never answered, requestPermission() never
+                // settled: Chromium's own answer, then. Nor its videos found, for no one.)
+                if test != "nonotify" && !direct {
                     crate::notify::install(context);
                 }
                 // The videos it plays, found: the app offers to save them (media.rs).
-                if test != "nomedia" {
+                if test != "nomedia" && !direct {
                     crate::media::install(context);
                 }
                 // Its tab's volume: its media's, its Web Audio's (volume.js).
@@ -525,6 +536,11 @@ pub struct PageState {
     /// When it was last acted on (a button, a key, text: not the pointer moving over it): what a
     /// page may do only of the user's doing (the clipboard) goes by it.
     pub(crate) acted_at: Option<std::time::Instant>,
+    /// Its web profile's name (a view's, a page one opened, a direct window's web page): counted
+    /// while it lives (web.rs: profile_taken), a private one let go after its last.
+    pub(crate) profile: Option<String>,
+    /// A direct window's: in fullscreen as its page asked (the window's left when it asks out).
+    pub(crate) direct_fullscreen: bool,
 }
 
 impl PageState {
@@ -541,8 +557,7 @@ impl PageState {
         for (i, key) in self.last.into_iter().enumerate() {
             let (Some(key), Some((texture, _))) = (key, if i == 0 { &self.page } else { &self.popup }) else { continue };
             if let Some(layer) = self.imported.get(&key) {
-                gpu.copy(layer, texture);
-                self.painted = true;
+                gpu.copy(layer, texture); // (its window drawn again by who called: app.rs; not said painted too, drawn twice)
             }
         }
     }
@@ -692,6 +707,14 @@ wrap_display_handler! {
                 Some(web) => web.events.push(serde_json::json!({ "fullscreen": fullscreen != 0 })), // (the app's to show it so)
                 None => s.fullscreen = Some(fullscreen != 0),
             }
+            // A direct page's window: CEF's own, and salir's to put in fullscreen all the same (its
+            // style, Alloy: "the client is responsible for triggering the fullscreen transition"). It
+            // wasn't: a game's or a video's fullscreen filled the window, which stayed as it was.
+            if let Some(window) = s.window.clone() {
+                s.direct_fullscreen = fullscreen != 0;
+                drop(s);
+                window.set_fullscreen(fullscreen);
+            }
         }
 
         fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
@@ -733,10 +756,12 @@ wrap_display_handler! {
         fn on_console_message(&self, _browser: Option<&mut Browser>, level: LogSeverity, message: Option<&CefString>, source: Option<&CefString>, line: ::std::os::raw::c_int) -> ::std::os::raw::c_int {
             // SALIR_CONSOLE=1: pages' console, on stderr; "errors" (salir run from the command line,
             // main.rs): their warnings and errors alone.
-            let shown = match std::env::var("SALIR_CONSOLE").as_deref() {
-                Err(_) => false,
-                Ok("errors") => level == LogSeverity::WARNING || level == LogSeverity::ERROR || level == LogSeverity::FATAL,
-                Ok(_) => true,
+            // (Read once: not for every line a page says.)
+            static CONSOLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let shown = match CONSOLE.get_or_init(|| std::env::var("SALIR_CONSOLE").ok()).as_deref() {
+                None => false,
+                Some("errors") => level == LogSeverity::WARNING || level == LogSeverity::ERROR || level == LogSeverity::FATAL,
+                Some(_) => true,
             };
             if shown {
                 eprintln!("console: {} ({}:{line})", message.map(|m| m.to_string()).unwrap_or_default(), source.map(|s| s.to_string()).unwrap_or_default());
@@ -754,7 +779,7 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
@@ -789,9 +814,12 @@ wrap_life_span_handler! {
                 web.events.push(serde_json::json!({ "handOff": { "url": url, "name": "", "mime": "", "size": -1 } }));
                 return 1;
             }
-            // (Not opened where the lists' popup rules say: an ad's.)
+            // (Not opened where the lists' popup rules say: an ad's. But in a site left as it is, the
+            // tab's: by its address, as its requests are, not the frame's that opened it alone, a
+            // sign-in's or a payment's frame there refused its window.)
             let opener = frame.map(|f| CefString::from(&f.url()).to_string()).unwrap_or_default();
-            if let Some(why) = crate::web::popup_refused(&url, &opener) {
+            let top = browser.and_then(|b| b.main_frame()).map(|m| CefString::from(&m.url()).to_string()).unwrap_or_default();
+            if let Some(why) = crate::web::popup_refused(&url, &opener).filter(|_| !crate::web::unblocked(&top)) {
                 trace!("popup refused ({why}): {url}");
                 if let Some(web) = &mut self.shared.state.borrow_mut().web {
                     web.events.push(serde_json::json!({ "popupBlocked": { "url": url, "why": why } }));
@@ -806,7 +834,7 @@ wrap_life_span_handler! {
             settings.windowless_frame_rate = frame_rate(&self.shared);
             settings.background_color = WEB_BACKGROUND;
             *client = Some(web_client(&shared));
-            *extra_info = crate::web::extra_info();
+            *extra_info = crate::web::extra_info(shared.state.borrow().profile.as_deref(), false);
             0
         }
 
@@ -830,6 +858,8 @@ wrap_life_span_handler! {
                 }
                 if self.shared.state.borrow().web.is_some() {
                     crate::web::created(&self.shared, browser);
+                } else if self.shared.state.borrow().profile.is_some() {
+                    crate::web::direct_created(browser); // (a direct window's web page: its profile's privacy settings, as a view's)
                 }
                 // (Its size may have been set before it was made: a web view's, as its element came.)
                 if let Some(h) = browser.host() {
@@ -840,7 +870,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(b) = &browser {
-                crate::web::media_gone(b.identifier());
+                crate::web::browser_gone(b.identifier());
             }
             let mut s = self.shared.state.borrow_mut();
             if let (Some(b), Some(ours)) = (&browser, &s.browser)
@@ -857,8 +887,12 @@ wrap_life_span_handler! {
                 web.events.push(serde_json::json!({ "closed": true }));
                 web.cdp_observer.take()
             });
+            let profile = s.profile.take();
             drop(s);
             drop(observer);
+            if let Some(profile) = profile {
+                crate::web::profile_left(&profile);
+            }
         }
     }
 }
@@ -880,6 +914,19 @@ wrap_request_handler! {
             trace!("a login asked for: {} ({})", text(host), text(realm));
             crate::web::ask_auth(browser.identifier(), serde_json::json!({ "origin": text(origin_url), "host": text(host), "port": port, "realm": text(realm), "scheme": text(scheme), "proxy": is_proxy != 0 }), callback.clone());
             1
+        }
+
+        // A page's process ended otherwise than by its page closing (crashed, killed, out of
+        // memory): a web view's app told, {"crashed": {code, reason}} (it says so in the tab, and
+        // loads it again as it's asked to); it was told nothing, the tab left as it last looked.
+        fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus, error_code: ::std::os::raw::c_int, error_string: Option<&CefString>) {
+            let Some(shared) = &self.shared else { return };
+            let reason = error_string.map(|e| e.to_string()).unwrap_or_default();
+            trace!("a web view's page's process ended ({error_code}): {reason}");
+            if let Some(web) = &mut shared.state.borrow_mut().web {
+                web.process = None; // (its next one's told, the same pid or not)
+                web.events.push(serde_json::json!({ "crashed": { "code": error_code, "reason": reason } }));
+            }
         }
 
         // A link a web view's page opens elsewhere (middle-clicked, Ctrl+clicked: a tab, behind or
@@ -982,6 +1029,12 @@ wrap_dialog_handler! {
             match s.files.remove(token) {
                 Some(paths) => give_files(callback, &paths),
                 None => {
+                    // (Those whose paths never came: not kept for ever, each a dialog left open.)
+                    if s.file_dialogs.len() >= 8 {
+                        for (_, old) in s.file_dialogs.drain() {
+                            old.cancel();
+                        }
+                    }
                     s.file_dialogs.insert(token.to_string(), callback.clone());
                 }
             }
@@ -1049,6 +1102,7 @@ wrap_client! {
         dialogs: DialogHandler,
         files_origin: Option<String>, // salir.files() allowed (WindowOptions::files): from this origin's top frame
         web: Option<WebHandlers>,
+        downloads: Option<DownloadHandler>, // (a direct window's web page's: it has no view's handlers)
     }
 
     impl Client {
@@ -1080,7 +1134,7 @@ wrap_client! {
             self.web.as_ref().map(|w| w.jsdialog.clone())
         }
         fn download_handler(&self) -> Option<DownloadHandler> {
-            self.web.as_ref().map(|w| w.download.clone())
+            self.web.as_ref().map(|w| w.download.clone()).or_else(|| self.downloads.clone())
         }
 
         fn on_process_message_received(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _source_process: ProcessId, message: Option<&mut ProcessMessage>) -> ::std::os::raw::c_int {
@@ -1203,6 +1257,10 @@ wrap_client! {
                 match s.file_dialogs.remove(&token) {
                     Some(callback) => give_files(&callback, &paths),
                     None => {
+                        // (Those whose dialog never came, the page's click refused: not kept for ever.)
+                        if s.files.len() >= 8 {
+                            s.files.clear();
+                        }
                         s.files.insert(token, paths);
                     }
                 }
@@ -1218,7 +1276,9 @@ wrap_client! {
 // not Chromium's 60 at most: a page at 60 on a 100 Hz screen shows video, scrolling, animation
 // unevenly (its frames held 1, 2, 3 refreshes). SALIR_FPS: another, for tests.
 fn frame_rate(shared: &Shared) -> i32 {
-    let rate = std::env::var("SALIR_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| shared.state.borrow().frame_rate);
+    // (Read once: pace() asks this of every page, every turn.)
+    static FPS: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let rate = FPS.get_or_init(|| std::env::var("SALIR_FPS").ok().and_then(|v| v.parse().ok())).unwrap_or_else(|| shared.state.borrow().frame_rate);
     if rate > 0 { rate.min(240) } else { 60 }
 }
 
@@ -1241,7 +1301,7 @@ pub struct WebHandlers {
 
 fn web_client(shared: &Shared) -> Client {
     let web = WebHandlers { load: crate::web::Loads::new(shared.clone()), find: crate::web::Finds::new(shared.clone()), jsdialog: crate::web::JsDialogs::new(shared.clone()), download: crate::web::Downloads::new(shared.clone()) };
-    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true, Some(shared.clone()), None), Dialogs::new(shared.clone()), None, Some(web))
+    SalirClient::new(shared.clone(), Some(Renderer::new(shared.clone())), Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(true, Some(shared.clone()), None), Dialogs::new(shared.clone()), None, Some(web), None)
 }
 
 /// A direct page's window: CEF's own, Chromium drawing into it and showing it (no
@@ -1274,14 +1334,20 @@ impl Page {
         };
         let renderer = direct.is_none().then(|| Renderer::new(shared.clone()));
         let files_origin = files.then(|| origin(url).to_string());
-        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false, None, Some(shared.clone())), Dialogs::new(shared.clone()), files_origin, None);
+        // (A direct window's web page: what it downloads kept, in ~/Downloads, as a view's with no
+        // place given. With no handler CEF dropped each, nothing said.)
+        let downloads = direct.as_ref().is_some_and(|d| d.web.is_some()).then(|| crate::web::Downloads::new(shared.clone()));
+        let mut client = SalirClient::new(shared.clone(), renderer, Display::new(shared.clone()), LifeSpan::new(shared.clone()), NoMenu::new(shared.clone()), Requests::new(false, None, Some(shared.clone())), Dialogs::new(shared.clone()), files_origin, None, downloads);
         if let Some(direct) = direct {
             // (A web page's: marked so, no window.salir in it; its profile's cookies, storage.)
             let (mut extra, mut context) = match &direct.web {
-                Some(profile) => (crate::web::extra_info(), Some(crate::web::context(profile)?)),
+                Some(profile) => (crate::web::extra_info(Some(profile), true), Some(crate::web::context(profile)?)),
                 None => (None, None),
             };
             let view = browser_view_create(Some(&mut client), Some(&url.into()), Some(&settings), extra.as_mut(), context.as_mut(), Some(&mut PlainView::new()))?;
+            if let Some(profile) = &direct.web {
+                crate::web::profile_taken(shared, profile);
+            }
             window_create_top_level(Some(&mut DirectDelegate::new(view.clone(), shared.clone(), direct.title, direct.width, direct.height, direct.app_id)))?;
             return Some(Page { browser: None, view: Some(view), shared: shared.clone() });
         }
@@ -1306,7 +1372,7 @@ impl Page {
         let url = "about:blank";
         let settings = BrowserSettings { windowless_frame_rate: frame_rate(shared), background_color: WEB_BACKGROUND, ..Default::default() };
         let window_info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: shared_textures() as _, external_begin_frame_enabled: paced() as _, ..Default::default() };
-        let mut extra = crate::web::extra_info();
+        let mut extra = crate::web::extra_info(shared.state.borrow().profile.as_deref(), false);
         let mut context = context;
         // (Made when its profile's ready: a new one's isn't at once. Its browser comes to
         // LifeSpan::on_after_created, as a popup's does.)
@@ -1424,6 +1490,13 @@ impl Page {
         if let Some(w) = &self.shared.state.borrow().window {
             w.set_title(Some(&title.into()));
         }
+    }
+
+    /// A direct page (CEF's own window), and whether its window's the active one, or isn't made
+    /// yet (app.rs: its input comes only as CEF's work is done, so that's done often then).
+    pub fn direct_active(&self) -> Option<bool> {
+        self.view.as_ref()?;
+        Some(self.shared.state.borrow().window.as_ref().is_none_or(|w| w.is_active() == 1))
     }
 
     /// The page told its fullscreen is over (its window left it otherwise: the window manager's).
@@ -1600,6 +1673,20 @@ wrap_window_delegate! {
             window.show();
             self.view.request_focus();
             self.shared.state.borrow_mut().window = Some(window.clone());
+        }
+
+        // Out of fullscreen, not by its page (the window manager's key): the page told, as a
+        // composited window's is.
+        fn on_window_fullscreen_transition(&self, window: Option<&mut Window>, is_completed: ::std::os::raw::c_int) {
+            let Some(window) = window else { return };
+            if is_completed == 0 || window.is_fullscreen() == 1 {
+                return;
+            }
+            if std::mem::replace(&mut self.shared.state.borrow_mut().direct_fullscreen, false)
+                && let Some(h) = self.view.browser().and_then(|b| b.host())
+            {
+                h.exit_fullscreen(1);
+            }
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {

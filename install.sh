@@ -31,7 +31,9 @@ tidy() {
   current="$(readlink -f "$lib" 2>/dev/null || true)"
   for old in "$versions"/*/; do # (names of their own: a function's are the script's)
     [ -d "$old" ] || continue
-    old="${old%/}"
+    # (As the link's read, and as /proc has it: whole, its links followed. With a link on the way
+    # to $PREFIX (a home elsewhere) neither matched: the version just installed was taken away.)
+    old="$(readlink -f "${old%/}")"
     [ "$old" = "$current" ] && continue
     if in_use "$old"; then
       echo "salir: kept $old (in use: taken away at a later install)"

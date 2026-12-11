@@ -1500,7 +1500,10 @@ impl ApplicationHandler<Event> for App {
         // CEF's work: when it asked for it, and at least every 1/30 s whether it did or not.
         let asked = PUMP_AT.lock().unwrap().is_some_and(|at| at <= now);
         let last = *PUMPED.lock().unwrap();
-        let interval = if self.windows.values().any(|w| w.surface.is_none()) { PUMP_DIRECT } else { PUMP_AT_LEAST };
+        // (A direct window that's the one used, or not made yet: one behind, or closing, left the
+        // whole of salir waking 250 times a second for as long as it was open.)
+        let direct = self.windows.values().any(|w| w.surface.is_none() && !w.closing && w.page.as_ref().is_some_and(|p| p.direct_active() != Some(false)));
+        let interval = if direct { PUMP_DIRECT } else { PUMP_AT_LEAST };
         if asked || last.is_none_or(|l| now - l >= interval) {
             *PUMP_AT.lock().unwrap() = None;
             *PUMPED.lock().unwrap() = Some(now);

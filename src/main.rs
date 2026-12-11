@@ -85,7 +85,12 @@ fn to_url(s: &str) -> String {
         return s.to_string();
     }
     match std::fs::canonicalize(s) {
-        Ok(p) => format!("file://{}", p.display()),
+        // (Its path's bytes as an address has them: a "#" or "?" in a file's name ended it there.)
+        Ok(p) => {
+            use std::os::unix::ffi::OsStrExt;
+            let path: String = p.as_os_str().as_bytes().iter().map(|&b| if b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            format!("file://{path}")
+        }
         Err(_) => s.to_string(),
     }
 }

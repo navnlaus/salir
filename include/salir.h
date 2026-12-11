@@ -32,7 +32,9 @@ typedef struct salir_plugin {
   /* Draw a frame into `fbo` (it's the embed's own, kept between frames). */
   void (*render)(void *embed, uint32_t fbo, int width, int height);
   /* A message from the page (handle.send(message)), JSON; input on the element too,
-   * if the page asked for it: {"input": {"type": "pointerdown", "x", "y", ...}}. */
+   * if the page asked for it: {"input": {"type": "pointerdown", "x", "y", ...}}; the
+   * window's own, given straight (the element's input="direct"), has "direct": true and
+   * its types are "move", "motion", "down", "up", "wheel", "keydown", "keyup", "focus", "blur". */
   void (*message)(void *embed, const char *json);
   /* Gone (removed from the page, the page or its window closed). */
   void (*destroy)(void *embed);

@@ -82,8 +82,9 @@
   const unknownType = (type) => !type || /octet-stream|binary|text\/plain|image\//i.test(type);
 
   const XHR = XMLHttpRequest.prototype, xhrOpen = XHR.open;
+  const heardOf = new WeakSet(); // (listened to once: one opened again, for its next request, had a listener more each time)
   XHR.open = nat(function open(...args) {
-    this.addEventListener("load", () => {
+    if (!heardOf.has(this)) heardOf.add(this), this.addEventListener("load", () => {
       try {
         const type = this.getResponseHeader("content-type") || "", size = Number(this.getResponseHeader("content-length") || 0);
         file(this.responseURL, type, size, this.status);
@@ -178,7 +179,12 @@
     const box = root.querySelector("div");
     (document.body ?? document.documentElement).append(host);
     const draw = () => {
-      if (!v.isConnected) return;
+      if (!v.isConnected) {
+        // (Its video gone from the page: the numbers with it, not drawn for nothing from then on.)
+        clearInterval(overlays.get(v)?.timer);
+        host.remove();
+        return void overlays.delete(v);
+      }
       const r = v.getBoundingClientRect();
       box.style.left = `${Math.max(4, r.left + 8)}px`;
       box.style.top = `${Math.max(4, r.top + 8)}px`;
@@ -205,7 +211,8 @@
   // of its started and not ended, its context running. Told as it changes (media.audible: "1" or
   // ""), silence only once it's lasted a second and a half (a track's gap, the next one coming).
   const elements = new Set(); // WeakRefs of those seen playing
-  const sources = new Set(); // Web Audio's started, not ended
+  const sources = new Set(); // Web Audio's started, not ended: WeakRefs (one never stopped, let go by its page, isn't kept)
+  const contexts = new WeakSet(); // (those heard of: looked at again as they start, stop, close)
   let audible = false, quietSince = 0, ticking = 0;
   const sounds = (el) => !el.paused && !el.ended && !el.muted && el.volume > 0 && (el.webkitAudioDecodedByteCount ?? 1) > 0;
   const check = () => {
@@ -216,8 +223,9 @@
       else if (sounds(el)) now = true;
       else if (!el.paused && !el.ended) playing = true; // (its sound not decoded yet, or muted)
     }
-    for (const n of sources) {
-      if (n.context.state === "closed") sources.delete(n);
+    for (const r of sources) {
+      const n = r.deref();
+      if (!n || n.context.state === "closed") sources.delete(r);
       else if (n.context.state === "running") now = true;
     }
     if (now) quietSince = 0;
@@ -231,7 +239,8 @@
     }
     // (Looked at again while anything might sound: its decoding starts a moment after playing.)
     clearTimeout(ticking);
-    if (now || playing || sources.size || audible) ticking = setTimeout(check, 500);
+    // (Not for sources in a context that isn't running: it says when it is, below.)
+    if (now || playing || audible) ticking = setTimeout(check, 500);
   };
   const seen = new WeakSet();
   const watch = (el) => {
@@ -252,8 +261,10 @@
   const SP = globalThis.AudioScheduledSourceNode?.prototype, start = SP?.start;
   if (start) {
     SP.start = nat(function start_() {
-      sources.add(this);
-      this.addEventListener("ended", () => (sources.delete(this), check()), { once: true });
+      const ref = new WeakRef(this), context = this.context;
+      sources.add(ref);
+      this.addEventListener("ended", () => (sources.delete(ref), check()), { once: true });
+      if (!contexts.has(context)) contexts.add(context), context.addEventListener("statechange", check, { passive: true });
       queueMicrotask(check);
       return start.apply(this, arguments);
     }, "start");

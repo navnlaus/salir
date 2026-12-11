@@ -17,19 +17,60 @@
 //! A host is matched by itself and each domain it's under (www.youtube.com: youtube.com, com),
 //! and as an entity: youtube.*
 
+use serde_json::value::RawValue;
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 pub const SWITCH: &str = "salir-cosmetic";
 
-thread_local! {
-    // The file's contents, read once a process (again if it's changed): path, when, what.
-    static DATA: RefCell<Option<(String, Option<SystemTime>, std::rc::Rc<Value>)>> = const { RefCell::new(None) };
+// The file as read: each part's entries by key, an entry's text as it's written, made a value only
+// when it's looked up (a page's few hosts). Read whole into values, megabytes of them (every site's
+// selectors), it took each page process's start that long, and its memory, for a handful used.
+type Raw = HashMap<String, Box<RawValue>>;
+#[derive(Default)]
+struct Data {
+    code: Raw,
+    deps: Raw,
+    func: Raw,
+    aliases: Raw,
+    js: Raw,
+    js_generic: Vec<Value>,
+    js_except: Raw,
+    css: Raw,
+    css_except: Raw,
 }
 
-fn data(path: &str) -> Option<std::rc::Rc<Value>> {
+impl Data {
+    fn read(text: &str) -> Option<Data> {
+        let top: Raw = serde_json::from_str(text).ok()?;
+        let part = |k: &str| top.get(k).and_then(|r| serde_json::from_str::<Raw>(r.get()).ok()).unwrap_or_default();
+        Some(Data {
+            code: part("code"),
+            deps: part("deps"),
+            func: part("fn"),
+            aliases: part("aliases"),
+            js: part("js"),
+            js_generic: top.get("jsGeneric").and_then(|r| serde_json::from_str(r.get()).ok()).unwrap_or_default(),
+            js_except: part("jsExcept"),
+            css: part("css"),
+            css_except: part("cssExcept"),
+        })
+    }
+}
+
+// An entry, as a value.
+fn at(part: &Raw, key: &str) -> Option<Value> {
+    part.get(key).and_then(|r| serde_json::from_str(r.get()).ok())
+}
+
+thread_local! {
+    // The file's contents, read once a process (again if it's changed): path, when, what.
+    static DATA: RefCell<Option<(String, Option<SystemTime>, std::rc::Rc<Data>)>> = const { RefCell::new(None) };
+}
+
+fn data(path: &str) -> Option<std::rc::Rc<Data>> {
     let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     DATA.with(|d| {
         if let Some((p, t, v)) = &*d.borrow()
@@ -38,8 +79,7 @@ fn data(path: &str) -> Option<std::rc::Rc<Value>> {
         {
             return Some(v.clone());
         }
-        let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-        let value = std::rc::Rc::new(value);
+        let value = std::rc::Rc::new(Data::read(&std::fs::read_to_string(path).ok()?)?);
         *d.borrow_mut() = Some((path.to_string(), mtime, value.clone()));
         Some(value)
     })
@@ -82,26 +122,25 @@ pub fn script_for(path: &str, url: &str) -> Option<String> {
     // Scriptlets: the site's and every site's, but those excepted here.
     let mut excepted: HashSet<String> = HashSet::new();
     for k in &keys {
-        excepted.extend(strings(d["jsExcept"].get(k)));
+        excepted.extend(strings(at(&d.js_except, k).as_ref()));
     }
     let mut calls: Vec<(String, Vec<String>)> = vec![];
     if !excepted.contains("") {
-        let mut rules: Vec<&Value> = d["jsGeneric"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-        for k in &keys {
-            if let Some(a) = d["js"].get(k).and_then(Value::as_array) {
-                rules.extend(a.iter());
-            }
+        let sites: Vec<Value> = keys.iter().filter_map(|k| at(&d.js, k)).collect();
+        let mut rules: Vec<&Value> = d.js_generic.iter().collect();
+        for a in sites.iter().filter_map(Value::as_array) {
+            rules.extend(a.iter());
         }
         let mut seen = HashSet::new();
         for r in rules {
             let Some(name) = r.get(0).and_then(Value::as_str) else { continue };
-            let name = d["aliases"].get(name).and_then(Value::as_str).unwrap_or(name).to_string();
+            let name = at(&d.aliases, name).and_then(|a| a.as_str().map(str::to_owned)).unwrap_or_else(|| name.to_string());
             let args = strings(r.get(1));
             let key = format!("{name}\t{}", args.join("\t"));
             if !applies(r.get(2)) || excepted.contains(&key) || excepted.contains(&name) || !seen.insert(key) {
                 continue;
             }
-            if d["fn"].get(&name).is_some() {
+            if d.func.contains_key(&name) {
                 calls.push((name, args));
             }
         }
@@ -109,11 +148,11 @@ pub fn script_for(path: &str, url: &str) -> Option<String> {
     // Elements hidden: the site's selectors, but those excepted here.
     let mut css_off: HashSet<String> = HashSet::new();
     for k in &keys {
-        css_off.extend(strings(d["cssExcept"].get(k)));
+        css_off.extend(strings(at(&d.css_except, k).as_ref()));
     }
     let mut selectors: Vec<String> = vec![];
     for k in &keys {
-        selectors.extend(strings(d["css"].get(k)).into_iter().filter(|s| !css_off.contains(s)));
+        selectors.extend(strings(at(&d.css, k).as_ref()).into_iter().filter(|s| !css_off.contains(s)));
     }
     if calls.is_empty() && selectors.is_empty() {
         return None;
@@ -137,17 +176,18 @@ pub fn script_for(path: &str, url: &str) -> Option<String> {
             if !emitted.insert(name.clone()) {
                 continue;
             }
-            if let Some(src) = d["code"].get(&name).and_then(Value::as_str) {
+            if let Some(src) = at(&d.code, &name).as_ref().and_then(Value::as_str) {
                 code.push_str(src);
                 code.push('\n');
             }
-            stack.extend(strings(d["deps"].get(&name)));
+            stack.extend(strings(at(&d.deps, &name).as_ref()));
         }
         out.push_str("try {\nconst scriptletGlobals = {};\n");
         out.push_str(&code);
         for (name, args) in &calls {
-            let f = d["fn"][name].as_str().unwrap_or("");
-            out.push_str(&format!("try {{ {f}(...{}); }} catch (e) {{}}\n", serde_json::to_string(args).unwrap()));
+            let f = at(&d.func, name).and_then(|f| f.as_str().map(str::to_owned)).unwrap_or_default();
+            out.push_str(
+&format!("try {{ {f}(...{}); }} catch (e) {{}}\n", serde_json::to_string(args).unwrap()));
         }
         out.push_str("} catch (e) {}\n");
     }

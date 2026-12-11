@@ -66,7 +66,7 @@
       send(m);
     };
     const formOf = (el) => el?.form ?? el?.closest?.("form") ?? document;
-    addEventListener("submit", (e) => submitted(e.target), true);
+    addEventListener("submit", (e) => e.isTrusted && submitted(e.target), true); // (the user's: not one the page made up, a form of its own filling)
     addEventListener("keydown", (e) => e.isTrusted && e.key === "Enter" && e.target instanceof HTMLInputElement && submitted(formOf(e.target)), true);
     addEventListener("click", (e) => {
       const b = e.isTrusted && e.target.closest?.("button, input[type=submit], [role=button]");

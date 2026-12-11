@@ -36,7 +36,9 @@
     // sees its own: connect() returns what it was given, destination is the context's own. (Not an
     // OfflineAudioContext's: rendered, not heard.)
     const N = globalThis.AudioNode?.prototype, AD = globalThis.AudioDestinationNode;
-    const gains = new Map(); // a context -> its gain (iterated: the scale changed), weakly held
+    // (The gains, iterated as the scale changes: weakly held, as their contexts are. Held as they
+    // were, each kept its context, which a gain names: none was ever let go.)
+    const gains = new Set();
     const gainOf = new WeakMap();
     const through = (node, dest) => {
       if (!(dest instanceof AD) || (globalThis.OfflineAudioContext && dest.context instanceof OfflineAudioContext)) return dest;
@@ -45,7 +47,7 @@
         g = new GainNode(dest.context, { gain: s });
         connect.call(g, dest);
         gainOf.set(dest.context, g);
-        gains.set(new WeakRef(dest.context), g);
+        gains.add(new WeakRef(g));
       }
       return g;
     };
@@ -65,8 +67,9 @@
       value: (v) => {
         s = Math.min(1, Math.max(0, Number(v) || 0));
         for (const el of document.querySelectorAll("audio, video")) put(el);
-        for (const [ref, g] of gains) {
-          if (ref.deref()) g.gain.value = s;
+        for (const ref of gains) {
+          const g = ref.deref();
+          if (g) g.gain.value = s;
           else gains.delete(ref);
         }
       },

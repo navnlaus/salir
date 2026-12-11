@@ -115,9 +115,17 @@ impl Rules {
     /// The popup rules in a filter list's text.
     pub fn parse(text: &str) -> Rules {
         let mut rules = Rules::default();
+        // ("badfilter": the rule it names, the same without that option, isn't one; nor is it itself.
+        // They were taken as rules of their own: what a list meant to let through, refused twice.)
+        let without = |line: &str| line.rsplit_once('$').map(|(pat, opts)| format!("{pat}${}", opts.split(',').map(str::trim).filter(|o| *o != "badfilter").collect::<Vec<_>>().join(",")));
+        let is_bad = |line: &str| line.rsplit_once('$').is_some_and(|(_, opts)| opts.split(',').any(|o| o.trim() == "badfilter"));
+        let bad: std::collections::HashSet<String> = text.lines().map(str::trim).filter(|l| l.contains("popup") && is_bad(l)).filter_map(without).collect();
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('!') || line.contains("##") || line.contains("#@#") || line.contains("#?#") || !line.contains("popup") {
+                continue;
+            }
+            if is_bad(line) || (!bad.is_empty() && without(line).is_some_and(|l| bad.contains(&l))) {
                 continue;
             }
             let Some((pat, opts)) = line.rsplit_once('$') else { continue };
@@ -185,5 +193,8 @@ mod tests {
         assert_eq!(r.refuses("https://site.com/", "https://b.com/"), None);
         assert_eq!(r.refuses("https://site.com/", "https://www.a.com/"), Some("filters"));
         assert_eq!(r.refuses("https://normal.com/", "https://p.org/"), None);
+        let r = Rules::parse("||shop.example^$popup\n||shop.example^$popup,badfilter\n||ads.example^$popup");
+        assert_eq!(r.refuses("https://shop.example/", "https://p.org/"), None);
+        assert_eq!(r.refuses("https://ads.example/", "https://p.org/"), Some("filters"));
     }
 }
