@@ -30,6 +30,7 @@
   const listeners = new Set();
   const embeds = new Map(); // id -> { element, handlers, last }
   let nextId = 1, following = false;
+  let closeAsked = null; // the page's, asked before its window's closed (onCloseRequest)
 
   // Where each embed's element is (CSS pixels, from the window's top left), told when it changes.
   function follow() {
@@ -78,6 +79,17 @@
     },
     close() {
       post({ $: "close" });
+    },
+    // fn: called when the window's asked to close (its close button, the window manager's key),
+    // in place of closing it: the page closes it itself (salir.close()) or not (unsaved changes).
+    // null: closed as it's asked, again.
+    onCloseRequest(fn) {
+      closeAsked = typeof fn === "function" ? fn : null;
+      post({ $: "close.ask", on: !!closeAsked });
+    },
+    _closeRequested() {
+      if (closeAsked) closeAsked();
+      else post({ $: "close" });
     },
     // Local files as File objects (`paths`: absolute): to read, or to drag out to other
     // programs as files (dataTransfer.items.add). Only where the app allows it (its own page),

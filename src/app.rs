@@ -176,6 +176,10 @@ struct Win {
     modifiers: ModifiersState,
     last_click: Option<(Instant, u8, (f64, f64), i32)>,
     closing: bool,
+    /// Its page asked to be asked before its window's closed (salir.onCloseRequest: unsaved
+    /// changes), and when it last was.
+    ask_close: bool,
+    close_asked: Option<Instant>,
     /// The embed the window's input goes to directly (input="direct"), and whether the pointer's locked.
     capture: Option<(u64, bool)>,
     focused: bool,
@@ -330,6 +334,8 @@ impl App {
                 modifiers: ModifiersState::empty(),
                 last_click: None,
                 closing: false,
+                ask_close: false,
+                close_asked: None,
                 capture: None,
                 focused: true,
                 fullscreen: false,
@@ -529,6 +535,7 @@ impl App {
                 // A new page: the last one's embeds are gone with it.
                 if let Some(mut w) = self.windows.remove(&key) {
                     w.release(false);
+                    w.ask_close = false; // (the page before's)
                     web_keyboard(&mut w, None); // (a web view of it had the keys: the page's again)
                     (w.hover, w.grab) = (None, None);
                     self.drop_embeds(&mut w, |_| true);
@@ -543,6 +550,11 @@ impl App {
                 }
                 if self.control {
                     control::emit(json!({ "message": { "window": window, "message": message } }));
+                }
+            }
+            "close.ask" => {
+                if let Some(w) = self.windows.get_mut(&key) {
+                    w.ask_close = m.get("on").and_then(Value::as_bool).unwrap_or(true);
                 }
             }
             "close" => {
@@ -1385,7 +1397,17 @@ impl ApplicationHandler<Event> for App {
         let Some(page) = &w.page else { return };
         let Some(window) = w.window().cloned() else { return };
         match event {
-            WindowEvent::CloseRequested => close(w),
+            // Its close button (the window manager's): closed; or, where its page asked to be asked
+            // first (unsaved changes: salir.onCloseRequest), the page told, which closes it itself
+            // (salir.close()) or not. Asked twice within 1.5 s: closed (a page that doesn't answer).
+            WindowEvent::CloseRequested => {
+                if w.ask_close && !w.closing && w.close_asked.is_none_or(|t| t.elapsed() > Duration::from_millis(1500)) {
+                    w.close_asked = Some(Instant::now());
+                    page.run("window.salir && salir._closeRequested && salir._closeRequested()");
+                } else {
+                    close(w);
+                }
+            }
             WindowEvent::Resized(size) => {
                 trace!("window {} resized: {}×{} px", w.id, size.width, size.height);
                 // Its pages' frames a second: its screen's refresh rate (known once it's shown, or moved).

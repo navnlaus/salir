@@ -213,6 +213,9 @@ JSON lines, commands on stdin, events on stdout (`src/control.rs`):
                         web profile "profile"'s cookies and storage (a web view's: "default"…))
 → {"send": {"window": "w1", "message": …}}        (salir.on in the page)
 → {"close": "w1"}      → {"quit": true}             (or stdin closed)
+                       (a window's own close button asks its page first where the page has said
+                        salir.onCloseRequest(fn): fn closes it, salir.close(), or doesn't; asked
+                        twice within 1.5 s, it's closed)
 → {"trust_certificate": "-----BEGIN CERTIFICATE-----…"}   (as --trust-certificate)
 ← {"ready": true}  {"opened": "w1"}  {"closed": "w1"}  {"error": "…"}
 ← {"message": {"window": "w1", "message": …}}       (salir.send in the page)
