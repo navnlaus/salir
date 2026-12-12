@@ -465,6 +465,63 @@ const PACE_INPUT: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Off-screen pages' frames asked for by salir (external begin frames: Page::pace), not started
 /// by Chromium's timer; SALIR_BEGIN_FRAMES=chromium: Chromium's (at the screen's rate, as before).
+/// Chromium's GPU process watched: when it's gone and another has taken its place (a crash: a
+/// driver's, one of Chromium's checks), the pages whose frames salir paces (off screen: paced())
+/// have stopped for good. CEF's view waits for the answer to the frame it had asked for as the
+/// process went (begin_frame_pending_, cleared only by that answer, dropped with the process)
+/// and asks for no other: measured, a stream's picture stopped there for good, its sound went on.
+/// A direct window's (Chromium's own frames) draws again. Said (stderr), and told the app
+/// ({"gpu_restarted": n}, the how-many'th) where it's `control`. (The GPU process: the only
+/// child of the zygote that isn't sandboxed, --no-zygote-sandbox; looked at every 2 s.)
+#[cfg(target_os = "linux")]
+pub fn watch_gpu_process(control: bool) {
+    if !paced() {
+        return;
+    }
+    let watch = move || {
+        let (mut zygote, mut gpu, mut restarts) = (None::<u32>, None::<u32>, 0u32);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            zygote = zygote.or_else(gpu_zygote);
+            let Some(z) = zygote else { continue };
+            let Ok(children) = std::fs::read_to_string(format!("/proc/{z}/task/{z}/children")) else {
+                zygote = None;
+                continue;
+            };
+            let kids: Vec<u32> = children.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+            match gpu {
+                Some(old) if !kids.is_empty() && !kids.contains(&old) => {
+                    restarts += 1;
+                    eprintln!("salir: Chromium's GPU process ended and was started again: pages drawn off screen get no more frames (CEF waits for the answer to one asked for as it went)");
+                    if control {
+                        crate::control::emit(serde_json::json!({ "gpu_restarted": restarts }));
+                    }
+                    gpu = kids.first().copied();
+                }
+                None => gpu = kids.first().copied(),
+                _ => {}
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("salir-gpu-watch".into()).spawn(watch);
+}
+
+// This process's child that's the zygote with no sandbox (the GPU process's parent).
+#[cfg(target_os = "linux")]
+fn gpu_zygote() -> Option<u32> {
+    for task in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+        for pid in children.split_whitespace().filter_map(|p| p.parse::<u32>().ok()) {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+            if args.contains(&&b"--type=zygote"[..]) && args.contains(&&b"--no-zygote-sandbox"[..]) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
 pub fn paced() -> bool {
     static PACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PACED.get_or_init(|| std::env::var("SALIR_BEGIN_FRAMES").as_deref() != Ok("chromium"))

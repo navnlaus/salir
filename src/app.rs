@@ -118,6 +118,8 @@ pub fn run(salir: Salir) -> std::process::ExitCode {
         control::listen(proxy.clone());
         control::emit(json!({ "ready": true }));
     }
+    #[cfg(target_os = "linux")]
+    browser::watch_gpu_process(salir.control);
     let mut app = App {
         gpu,
         #[cfg(target_os = "linux")]

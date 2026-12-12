@@ -10,6 +10,7 @@
 //!   {"opened": "w1"}  {"closed": "w1"}
 //!   {"message": {"window": "w1", "message": …}}   from the page: salir.send(message)
 //!   {"popup": {"window": "w1", "url": "…"}}       window.open() or a target=_blank link (not opened)
+//!   {"gpu_restarted": n}                          Chromium's GPU process crashed: off-screen pages frozen (browser::watch_gpu_process)
 //!   {"error": "…"}
 
 use crate::app::Event;

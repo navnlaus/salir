@@ -220,6 +220,9 @@ JSON lines, commands on stdin, events on stdout (`src/control.rs`):
 ← {"ready": true}  {"opened": "w1"}  {"closed": "w1"}  {"error": "…"}
 ← {"message": {"window": "w1", "message": …}}       (salir.send in the page)
 ← {"popup": {"window": "w1", "url": "…"}}           (window.open, target=_blank: not opened)
+← {"gpu_restarted": n}                             (Chromium's GPU process crashed and was started
+                       again: the windows with embeds (off screen, paced) get no more frames, a
+                       CEF bug; a direct window draws again. The app's to say so, or to start over)
 ```
 
 A link a window's page opens elsewhere (window.open, target=_blank, a link middle- or
