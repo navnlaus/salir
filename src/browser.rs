@@ -734,6 +734,11 @@ wrap_render_handler! {
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
+            // Sent now, and what's done let go: write_texture's copy (a whole frame) waits otherwise
+            // for the next frame shown of any window's, and when none is (a window whose surface gives
+            // none, phil's only one on its workspace) they were kept, each, 700 MB a second.
+            gpu.queue.submit([]);
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
             state.painted = true;
             if type_ != PaintElementType::POPUP {
             }

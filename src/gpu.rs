@@ -142,7 +142,8 @@ impl Gpu {
                 surface.surface.configure(&self.device, &surface.config);
                 t
             }
-            _ => {
+            other => {
+                trace!("window's surface gave no frame ({}): configured again", match other { wgpu::CurrentSurfaceTexture::Timeout => "timeout", wgpu::CurrentSurfaceTexture::Occluded => "occluded", wgpu::CurrentSurfaceTexture::Outdated => "outdated", wgpu::CurrentSurfaceTexture::Lost => "lost", _ => "other" });
                 surface.surface.configure(&self.device, &surface.config);
                 return;
             }
