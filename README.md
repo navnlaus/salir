@@ -56,6 +56,7 @@ salir page.html                              # a window with the page
 salir --plugin video=libmyvideo.so app.html  # embeds of kind "video" from a plugin
 salir --direct game.html                     # Chromium's own window: no compositing, no embeds; WebGPU on
 salir --control                              # driven by another program (below)
+salir --direct -- npm run dev                 # runs the command, opens the first http:// address it prints; ends it on closing
 ```
 
 Options: `--title`, `--size WxH`, `--app-id ID` (Wayland's, for window rules),

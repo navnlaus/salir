@@ -12,15 +12,28 @@
 //!   --name NAME          its data's folder: ~/.cache/NAME (salir)
 //!   --data DIR           its data's folder, any (CEF's profile: cache, cookies, storage)
 //!   --trust-certificate FILE   a certificate (PEM) whose errors are let through: that one alone
+//!
+//! salir [options] -- COMMAND [ARGS]
+//!
+//!   COMMAND run (a server: `node server.js`, `npm run dev`), its output passed on, and the first
+//!   http:// or https:// address it prints opened; it ends with salir, however salir ends
 
 use salir::{Salir, WindowOptions};
 use std::process::ExitCode;
 
+mod script;
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     // CEF's other processes are this program too, their arguments CEF's.
     if args.iter().any(|a| a.starts_with("--type=")) {
         return Salir::new("salir").run();
+    }
+    // (The environment as it came, for the command: before salir's own are set below.)
+    let env: Vec<_> = std::env::vars_os().collect();
+    let command = args.iter().position(|a| a == "--").map(|i| args.split_off(i)[1..].to_vec());
+    if command.as_ref().is_some_and(Vec::is_empty) {
+        return usage("a command after --");
     }
     let mut salir = Salir::new(value(&args, "--name").unwrap_or("salir"));
     if let Some(dir) = value(&args, "--data") {
@@ -57,7 +70,14 @@ fn main() -> ExitCode {
     if !control && std::env::var_os("SALIR_CONSOLE").is_none() {
         unsafe { std::env::set_var("SALIR_CONSOLE", "errors") };
     }
-    let url = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && ["--plugin", "--title", "--size", "--app-id", "--name", "--data", "--trust-certificate"].contains(&args[i - 1].as_str()))).map(|(_, a)| a).next_back();
+    let url = match &command {
+        Some(command) => match script::run(command, env, control) {
+            Ok(url) => Some(url),
+            Err(code) => return code,
+        },
+        None => None,
+    };
+    let url = url.as_ref().or_else(|| args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && !(*i > 0 && ["--plugin", "--title", "--size", "--app-id", "--name", "--data", "--trust-certificate"].contains(&args[i - 1].as_str()))).map(|(_, a)| a).next_back());
     match url {
         Some(url) => {
             let mut w = WindowOptions::new("main", to_url(url));
@@ -96,6 +116,6 @@ fn to_url(s: &str) -> String {
 }
 
 fn usage(what: &str) -> ExitCode {
-    eprintln!("salir: {what}\nusage: salir [--plugin KIND=PATH]... [--control] [--direct] [--webgpu | --no-webgpu] [--title T] [--size WxH] [--app-id ID] [--name NAME] [--data DIR] [--trust-certificate FILE] [URL or file]");
+    eprintln!("salir: {what}\nusage: salir [--plugin KIND=PATH]... [--control] [--direct] [--webgpu | --no-webgpu] [--title T] [--size WxH] [--app-id ID] [--name NAME] [--data DIR] [--trust-certificate FILE] [URL or file | -- COMMAND [ARGS]]");
     ExitCode::from(2)
 }
