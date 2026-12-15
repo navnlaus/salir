@@ -1495,7 +1495,13 @@ impl Page {
             (None, _) => now,
             (Some(asked), _) if answer.is_some() || !active => asked + every,
             (Some(asked), Some(input)) => (asked + patience).max(input + PACE_INPUT),
-            (Some(asked), None) => asked + every.max(PACE_UNANSWERED),
+            // No frame came of the one asked for. A page that's quick (its frames come well within
+            // a frame's time) had nothing new then: asked again at the next (a 60 fps video on a
+            // 100 Hz screen has none at four in ten, and waited PACE_UNANSWERED each time: measured,
+            // 35% of YouTube's frames dropped, 3 in 1200 with this). A slow one's still drawing
+            // (CEF takes no other meanwhile): left to, half as long again as its frames take.
+            (Some(asked), None) if st.frame_cost <= interval * 2 => asked + every,
+            (Some(asked), None) => asked + every.max(st.frame_cost.mul_f32(1.5).min(PACE_UNANSWERED)),
         };
         if due > now {
             return Some(due);
@@ -1503,7 +1509,9 @@ impl Page {
         if let Some(took) = answer {
             st.frame_cost = (st.frame_cost * 3 + took) / 4;
         }
-        st.begun_at = Some(now);
+        // (From when it was due, where that's not long since: a turn's lateness, a millisecond or
+        // two each, would add up otherwise, 100 a second asked for become 85.)
+        st.begun_at = Some(if now.saturating_duration_since(due) < every { due } else { now });
         st.input_since = None;
         drop(st);
         host.send_external_begin_frame();
